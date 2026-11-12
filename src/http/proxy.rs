@@ -106,14 +106,25 @@ pub async fn main(config: HttpConfig) -> std::io::Result<()> {
 
 // The default access log prints the request line with its query string,
 // which is where presigned URLs carry their signature. Log the same line
-// without the query: the credential must not end up in the logs.
+// without the query: the credential must not end up in the logs. The Referer
+// is cut the same way: a browser coming from a presigned URL sends it whole.
 fn access_log() -> middleware::Logger {
-    middleware::Logger::new(r#"%a "%{REQUEST_LINE}xi" %s %b "%{Referer}i" "%{User-Agent}i" %T"#)
+    middleware::Logger::new(r#"%a "%{REQUEST_LINE}xi" %s %b "%{REFERER}xi" "%{User-Agent}i" %T"#)
         .custom_request_replace("REQUEST_LINE", request_line)
+        .custom_request_replace("REFERER", referer)
 }
 
 fn request_line(req: &actix_web::dev::ServiceRequest) -> String {
     format!("{} {} {:?}", req.method(), req.path(), req.version())
+}
+
+fn referer(req: &actix_web::dev::ServiceRequest) -> String {
+    req.headers()
+        .get(actix_web::http::header::REFERER)
+        .and_then(|referer| referer.to_str().ok())
+        .and_then(|referer| referer.split(['?', '#']).next())
+        .unwrap_or("-")
+        .to_string()
 }
 
 #[cfg(test)]
