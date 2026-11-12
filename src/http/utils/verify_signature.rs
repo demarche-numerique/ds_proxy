@@ -317,6 +317,23 @@ mod tests {
         }
     }
 
+    // presigned_put with an empty segment in its path: S3 reads it as
+    // another key, so the signature must not carry over.
+    #[test]
+    fn a_signature_does_not_hold_for_a_path_with_an_added_empty_segment() {
+        let uri = "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711//test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+
+        let request = TestRequest::put()
+            .uri(uri)
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251113T155445Z");
+
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
+    }
+
     #[test]
     fn query_params_and_authorization_header() {
         let uri = "/upstream/drive-media-storage?list-type=2&encoding-type=url";

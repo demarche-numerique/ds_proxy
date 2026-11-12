@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
     PercentEncodingMode, SignableRequest, SignatureLocation, SigningError, SigningInstructions,
-    SigningSettings, sign,
+    SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4::SigningParams;
 use url::Url;
@@ -42,6 +42,8 @@ impl S3Config {
     ) -> Result<(SigningInstructions, String), SigningError> {
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
+        // S3 signs the path as written: an empty segment is part of the key.
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         settings.expires_in = expires_in;
 
         if expires_in.is_some() {
