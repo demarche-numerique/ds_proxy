@@ -45,9 +45,11 @@ pub fn encrypted_content_length(clear_length: usize, chunk_size: usize) -> usize
     HEADER_V2_SIZE + HEADERBYTES + clear_length + ABYTES * clear_length.div_ceil(chunk_size)
 }
 
-pub fn decrypted_content_length(encrypted_length: usize, decipher: DecipherType) -> usize {
+// None when the length cannot be the one of an object this format produces:
+// too short for its headers or for the tag of its last chunk.
+pub fn decrypted_content_length(encrypted_length: usize, decipher: DecipherType) -> Option<usize> {
     if encrypted_length == 0 {
-        return 0;
+        return Some(0);
     }
 
     match decipher {
@@ -59,11 +61,12 @@ pub fn decrypted_content_length(encrypted_length: usize, decipher: DecipherType)
             // The inverse of encrypted_content_length: a body of n full chunks
             // plus an optional remainder holds exactly div_ceil tags, since a
             // remainder is shorter than a full chunk.
-            let body = encrypted_length - header_size - HEADERBYTES;
-            body - ABYTES * body.div_ceil(ABYTES + chunk_size)
+            let body = encrypted_length.checked_sub(header_size + HEADERBYTES)?;
+            let tags = body.div_ceil(ABYTES.checked_add(chunk_size)?);
+            body.checked_sub(ABYTES * tags)
         }
 
-        DecipherType::Plaintext => encrypted_length,
+        DecipherType::Plaintext => Some(encrypted_length),
     }
 }
 
@@ -78,7 +81,7 @@ mod tests {
             let encrypted_length = encrypted_content_length(clear_length, chunk_size);
 
             prop_assert_eq!(
-                clear_length,
+                Some(clear_length),
                 decrypted_content_length(
                     encrypted_length,
                     DecipherType::Encrypted {
@@ -89,6 +92,35 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[test]
+    fn an_object_cut_inside_its_headers_or_a_tag_has_no_decrypted_length() {
+        let decipher = DecipherType::Encrypted {
+            chunk_size: 16,
+            key_id: 0,
+            header_size: HEADER_V2_SIZE,
+        };
+
+        assert_eq!(
+            None,
+            decrypted_content_length(HEADER_V2_SIZE + HEADERBYTES - 1, decipher)
+        );
+        assert_eq!(
+            None,
+            decrypted_content_length(HEADER_V2_SIZE + HEADERBYTES + ABYTES - 1, decipher)
+        );
+    }
+
+    #[test]
+    fn a_chunk_size_beyond_usize_has_no_decrypted_length() {
+        let decipher = DecipherType::Encrypted {
+            chunk_size: usize::MAX,
+            key_id: 0,
+            header_size: HEADER_V2_SIZE,
+        };
+
+        assert_eq!(None, decrypted_content_length(6353, decipher));
     }
 
     #[test]
@@ -106,7 +138,7 @@ mod tests {
             },
         );
 
-        assert_eq!(original_length, decrypted_length);
+        assert_eq!(Some(original_length), decrypted_length);
     }
 
     #[test]
@@ -125,7 +157,7 @@ mod tests {
             },
         );
 
-        assert_eq!(original_length, decrypted_length);
+        assert_eq!(Some(original_length), decrypted_length);
     }
 
     #[test]
@@ -145,7 +177,7 @@ mod tests {
             },
         );
 
-        assert_eq!(original_length, decrypted_length);
+        assert_eq!(Some(original_length), decrypted_length);
     }
 
     #[test]
@@ -162,7 +194,7 @@ mod tests {
             },
         );
 
-        assert_eq!(original_length, decrypted_length);
+        assert_eq!(Some(original_length), decrypted_length);
     }
 
     #[test]

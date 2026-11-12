@@ -39,8 +39,18 @@ pub async fn fetch(
 
     let (cypher_type, buff) = read_ds_header(&mut res).await;
 
-    let fetch_length =
-        original_length.map(|content_length| decrypted_content_length(content_length, cypher_type));
+    let fetch_length = original_length
+        .map(|content_length| {
+            decrypted_content_length(content_length, cypher_type).ok_or_else(|| {
+                error!(
+                    "upstream object too short to be decrypted for {} {}",
+                    req.method(),
+                    req.path()
+                );
+                actix_web::error::ErrorBadGateway("upstream object too short")
+            })
+        })
+        .transpose()?;
 
     let decoder = decode(config.keyring.clone(), res, cypher_type, buff);
 
