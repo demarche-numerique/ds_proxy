@@ -65,7 +65,7 @@ fn sign_request_with_time(
     )
     .unwrap();
 
-    let (signing_instructions, _signature) = s3_config.sign(time, signable_request, None);
+    let (signing_instructions, _signature) = s3_config.sign(time, signable_request, None).unwrap();
 
     for (name, value) in signing_instructions.headers() {
         req = req.insert_header((name, value));

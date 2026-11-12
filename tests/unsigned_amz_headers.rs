@@ -37,8 +37,9 @@ fn presign_with_headers(method: &str, url: &str, headers: &[(&str, &str)]) -> St
     )
     .unwrap();
 
-    let (instructions, _) =
-        s3_config.sign(SystemTime::now(), signable, Some(Duration::from_secs(60)));
+    let (instructions, _) = s3_config
+        .sign(SystemTime::now(), signable, Some(Duration::from_secs(60)))
+        .unwrap();
 
     let mut presigned = Url::parse(url).unwrap();
     for (name, value) in instructions.params() {

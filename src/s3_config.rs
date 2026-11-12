@@ -2,8 +2,8 @@ use std::time::{Duration, SystemTime};
 
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    PercentEncodingMode, SignableRequest, SignatureLocation, SigningInstructions, SigningSettings,
-    sign,
+    PercentEncodingMode, SignableRequest, SignatureLocation, SigningError, SigningInstructions,
+    SigningSettings, sign,
 };
 use aws_sigv4::sign::v4::SigningParams;
 use url::Url;
@@ -39,7 +39,7 @@ impl S3Config {
         time: SystemTime,
         request: SignableRequest<'a>,
         expires_in: Option<Duration>,
-    ) -> (SigningInstructions, String) {
+    ) -> Result<(SigningInstructions, String), SigningError> {
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
         settings.expires_in = expires_in;
@@ -59,6 +59,6 @@ impl S3Config {
             .unwrap()
             .into();
 
-        sign(request, &signing_params).unwrap().into_parts()
+        sign(request, &signing_params).map(|output| output.into_parts())
     }
 }
