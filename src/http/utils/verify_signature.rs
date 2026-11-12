@@ -377,6 +377,36 @@ mod tests {
         }
     }
 
+    // presigned_put with the parameters of its signature sent as headers:
+    // the query no longer shows a presigned URL, which the write-once guard
+    // relies on. The signature still computes, the unsigned headers do not
+    // pass.
+    #[test]
+    fn presigned_parameters_moved_to_headers_are_reported_unsigned() {
+        let request = TestRequest::put()
+            .uri("/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt")
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .insert_header(("x-amz-algorithm", "AWS4-HMAC-SHA256"))
+            .insert_header((
+                "x-amz-signature",
+                "1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef",
+            ))
+            .insert_header((
+                "x-amz-credential",
+                "an_access_key/20251113/eu-west-1/s3/aws4_request",
+            ))
+            .insert_header(("x-amz-date", "20251113T155445Z"))
+            .insert_header(("x-amz-expires", "60"))
+            .insert_header(("x-amz-signedheaders", "host;x-amz-acl"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251113T155445Z");
+
+        assert!(is_signature_valid_with_date(&request, &config(), now));
+        assert!(!unsigned_amz_headers(&request).is_empty());
+    }
+
     #[test]
     fn query_params_and_authorization_header() {
         let uri = "/upstream/drive-media-storage?list-type=2&encoding-type=url";
