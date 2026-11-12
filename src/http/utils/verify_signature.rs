@@ -80,7 +80,8 @@ fn is_signature_valid_with_date(
     log::debug!("Expected signature: {}", expected_signature);
     log::debug!("Provided signature: {}", provided_signature);
 
-    expected_signature == provided_signature
+    expected_signature.len() == provided_signature.len()
+        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes())
 }
 
 /// The request line as the proxy received it, which the rest of the proxy
