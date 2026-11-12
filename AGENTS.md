@@ -98,9 +98,13 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    encodés ou non), puis décodé une fois (`%2F` compris), pour que toutes
    les graphies encodées d'un même nom partagent un verrou : Swift décode le
    chemin avant de vérifier une TempURL (lu dans son middleware `tempurl`).
-   Une requête est reconnue présignée sur les clés de query décodées, et le
-   verrou dure aussi longtemps que le credential reste acceptable, jamais
-   moins d'une heure. Seule une réponse 2xx de l'amont consomme le verrou.
+   Une requête est reconnue présignée sur les clés de query décodées, `;`
+   compté comme séparateur (le `parse_qs` de Python le faisait avant 3.9.2),
+   et le verrou dure aussi longtemps que le credential reste acceptable,
+   jamais moins d'une heure. Swift lit `temp_url_expires` avec `int()` de
+   Python et en prend la première occurrence : le verrou retient la plus
+   lointaine, et une valeur illisible ici vaut la durée maximale. Seule une
+   réponse 2xx de l'amont consomme le verrou.
    `ensure_write_once`, `normalized_path`, `PresignedQuery`.
    Tests : `tests/ensure_write_once.rs`, `presigned.rs` et
    `middlewares/mod.rs` (unitaires).
