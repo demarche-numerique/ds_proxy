@@ -57,23 +57,23 @@ fn is_signature_valid_with_date(
         SignableBody::UnsignedPayload
     };
 
-    let url_without_signature = remove_s3_signature_params(request_url(request.uri()));
+    let url_without_signature = url_without_signature(request.uri());
 
     log::debug!("method: {}", request.method());
     log::debug!("URL without_signature: {}", url_without_signature);
     log::debug!("Signed params: {:?}", signed_pairs);
     log::debug!("Body for signing: {:?}", body);
 
-    let signable = SignableRequest::new(
+    let expected = SignableRequest::new(
         request.method().as_str(),
         url_without_signature,
         signed_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         body,
     )
-    .unwrap();
+    .and_then(|signable| s3_config.sign(s3_date.into(), signable, expires_in));
 
-    let Ok((_, expected_signature)) = s3_config.sign(s3_date.into(), signable, expires_in) else {
-        log::warn!("Signed headers cannot be canonicalised");
+    let Ok((_, expected_signature)) = expected else {
+        log::warn!("Request cannot be canonicalised");
         return false;
     };
 
@@ -95,6 +95,20 @@ fn request_url(uri: &Uri) -> Url {
         .expect("a request routed under /upstream has a path");
     Url::parse(&format!("http://ds-proxy{}", path_and_query))
         .expect("a request target parses under a fixed authority")
+}
+
+/// What the client signed: the path exactly as received, and the query
+/// without the parameters of the signature itself. The path does not go
+/// through `url::Url`, which resolves dot segments and reads a backslash as
+/// a slash: the upstream URL is built from the path as received, so a
+/// signature must not hold for a spelling that only resolves to it.
+fn url_without_signature(uri: &Uri) -> String {
+    let cleaned = remove_s3_signature_params(request_url(uri));
+
+    match cleaned.split_once('?') {
+        Some((_, query)) => format!("http://ds-proxy{}?{}", uri.path(), query),
+        None => format!("http://ds-proxy{}", uri.path()),
+    }
 }
 
 fn s3_date_is_valid(
@@ -333,6 +347,34 @@ mod tests {
         let now = to_utc_datetime("20251113T155445Z");
 
         assert!(!is_signature_valid_with_date(&request, &config(), now));
+    }
+
+    // presigned_put on other spellings of its path. The upstream URL is
+    // built from the path as received: a spelling that only resolves to the
+    // signed path may lead somewhere else.
+    #[test]
+    fn a_signature_holds_for_the_path_as_received_only() {
+        let signed = "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+        let now = to_utc_datetime("20251113T155445Z");
+
+        for spelling in [
+            "/upstream/../upstream/drive-media-storage/",
+            "/upstream/drive-media-storage/./",
+            "/upstream/drive-media-storage/other/../",
+            "/upstream/drive-media-storage\\",
+        ] {
+            let request = TestRequest::put()
+                .uri(&signed.replace("/upstream/drive-media-storage/", spelling))
+                .insert_header(("host", "localhost:4444"))
+                .insert_header(("x-amz-acl", "private"))
+                .to_http_request();
+
+            assert!(
+                !is_signature_valid_with_date(&request, &config(), now),
+                "{}",
+                spelling
+            );
+        }
     }
 
     #[test]
