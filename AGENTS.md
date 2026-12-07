@@ -105,7 +105,10 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    Python et en prend la première occurrence : le verrou retient la plus
    lointaine, et une valeur illisible ici vaut la durée maximale. Seule une
    réponse 2xx de l'amont consomme le verrou.
-   `ensure_write_once`, `normalized_path`, `PresignedQuery`.
+   Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
+   d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
+   l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,
+   `PresignedQuery`.
    Tests : `tests/ensure_write_once.rs`, `presigned.rs` et
    `middlewares/mod.rs` (unitaires).
 6. **`/local` ne sort jamais de son répertoire.** Le nom demandé est réduit

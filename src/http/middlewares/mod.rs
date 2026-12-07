@@ -5,19 +5,23 @@ use super::utils::verify_signature::{is_signature_valid, unsigned_amz_headers};
 use crate::write_once_service::WriteOnceService;
 use actix_web::http::{Method, Uri};
 use actix_web::{
-    Error,
+    Error, HttpMessage,
     body::MessageBody,
-    dev::{ServiceRequest, ServiceResponse},
+    dev::{Payload, ServiceRequest, ServiceResponse},
     error::{ErrorForbidden, ErrorUnauthorized},
     middleware::Next,
     web,
 };
 use chrono::Utc;
+use futures::{StreamExt, stream};
 use percent_encoding::percent_decode_str;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::task::Poll;
 use url::Url;
 
 pub async fn ensure_write_once(
-    req: ServiceRequest,
+    mut req: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
     let uri = req.uri();
@@ -42,8 +46,17 @@ pub async fn ensure_write_once(
     let path = normalized_path(uri);
 
     // key was set before, early return and deny access because we only write once
-    let locked = match write_once_service.lock(&path, lock_duration).await {
-        Ok(true) => true,
+    let lock = match write_once_service.lock(&path, lock_duration).await {
+        Ok(true) => {
+            let body_received = Rc::new(Cell::new(false));
+            let payload = req.take_payload();
+            req.set_payload(signal_end(payload, Rc::clone(&body_received)));
+            Some(HeldLock {
+                service: write_once_service,
+                path: Some(path),
+                body_received,
+            })
+        }
         Ok(false) => {
             log::warn!("Access denied: Redis key already exists: {:?}", path);
             return Err(ErrorForbidden("Access denied"));
@@ -57,7 +70,7 @@ pub async fn ensure_write_once(
                 path,
                 err
             );
-            false
+            None
         }
     };
 
@@ -67,15 +80,62 @@ pub async fn ensure_write_once(
     // Only a successful upstream answer consumes the lock. Anything else
     // (upstream refusal, proxy error) stored nothing, so the credential
     // must stay usable.
-    let succeeded = matches!(&result, Ok(response) if response.status().is_success());
-    if locked
-        && !succeeded
-        && let Err(err) = write_once_service.unlock(&path).await
-    {
-        log::error!("Failed to release write-once lock on {:?}: {}", path, err);
+    if let Some(lock) = lock {
+        if matches!(&result, Ok(response) if response.status().is_success()) {
+            lock.consume();
+        } else {
+            lock.release().await;
+        }
     }
 
     result
+}
+
+// Dropped unanswered when the client goes away. An incomplete body cannot have
+// been stored, so the lock is released; a complete one may have been.
+struct HeldLock {
+    service: web::Data<WriteOnceService>,
+    path: Option<String>,
+    body_received: Rc<Cell<bool>>,
+}
+
+impl HeldLock {
+    fn consume(mut self) {
+        self.path = None;
+    }
+
+    async fn release(mut self) {
+        if let Some(path) = self.path.take() {
+            unlock(&self.service, &path).await;
+        }
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && !self.body_received.get()
+        {
+            let service = self.service.clone();
+            actix_web::rt::spawn(async move { unlock(&service, &path).await });
+        }
+    }
+}
+
+async fn unlock(service: &WriteOnceService, path: &str) {
+    if let Err(err) = service.unlock(path).await {
+        log::error!("Failed to release write-once lock on {:?}: {}", path, err);
+    }
+}
+
+fn signal_end(payload: Payload, ended: Rc<Cell<bool>>) -> Payload {
+    let end = stream::poll_fn(move |_| {
+        ended.set(true);
+        Poll::Ready(None)
+    });
+    Payload::Stream {
+        payload: Box::pin(payload.chain(end)),
+    }
 }
 
 // The lock must hold on the object the request actually addresses. Swift
