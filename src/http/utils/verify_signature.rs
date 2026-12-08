@@ -38,8 +38,13 @@ fn is_signature_valid_with_date(
         }
     };
     let expires_in = extract_expires_in(&all_params);
-    let s3_date = extract_s3_date(&all_params);
-    let signed_pairs = extract_signed_pairs(&all_params);
+    let (Some(s3_date), Some(signed_pairs)) = (
+        extract_s3_date(&all_params),
+        extract_signed_pairs(&all_params),
+    ) else {
+        log::warn!("Missing or unreadable x-amz-date or SignedHeaders");
+        return false;
+    };
 
     if !s3_date_is_valid(now, s3_date, expires_in) {
         log::warn!("S3 date is invalid or too far in the past/future");
@@ -52,27 +57,31 @@ fn is_signature_valid_with_date(
         SignableBody::UnsignedPayload
     };
 
-    let url_without_signature = remove_s3_signature_params(request_url(request.uri()));
+    let url_without_signature = url_without_signature(request.uri());
 
     log::debug!("method: {}", request.method());
     log::debug!("URL without_signature: {}", url_without_signature);
     log::debug!("Signed params: {:?}", signed_pairs);
     log::debug!("Body for signing: {:?}", body);
 
-    let signable = SignableRequest::new(
+    let expected = SignableRequest::new(
         request.method().as_str(),
         url_without_signature,
         signed_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         body,
     )
-    .unwrap();
+    .and_then(|signable| s3_config.sign(s3_date.into(), signable, expires_in));
 
-    let (_, expected_signature) = s3_config.sign(s3_date.into(), signable, expires_in);
+    let Ok((_, expected_signature)) = expected else {
+        log::warn!("Request cannot be canonicalised");
+        return false;
+    };
 
     log::debug!("Expected signature: {}", expected_signature);
     log::debug!("Provided signature: {}", provided_signature);
 
-    expected_signature == provided_signature
+    expected_signature.len() == provided_signature.len()
+        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes())
 }
 
 /// The request line as the proxy received it, which the rest of the proxy
@@ -88,12 +97,33 @@ fn request_url(uri: &Uri) -> Url {
         .expect("a request target parses under a fixed authority")
 }
 
+/// What the client signed: the path exactly as received, and the query
+/// without the parameters of the signature itself. The path does not go
+/// through `url::Url`, which resolves dot segments and reads a backslash as
+/// a slash: the upstream URL is built from the path as received, so a
+/// signature must not hold for a spelling that only resolves to it.
+fn url_without_signature(uri: &Uri) -> String {
+    let cleaned = remove_s3_signature_params(request_url(uri));
+
+    match cleaned.split_once('?') {
+        Some((_, query)) => format!("http://ds-proxy{}?{}", uri.path(), query),
+        None => format!("http://ds-proxy{}", uri.path()),
+    }
+}
+
 fn s3_date_is_valid(
     now: DateTime<Utc>,
     s3_date: DateTime<Utc>,
     expires_in: Option<Duration>,
 ) -> bool {
-    if s3_date + expires_in.unwrap_or_default() < now - SIGNATURE_GRACE {
+    let Some(expires_at) = chrono::TimeDelta::from_std(expires_in.unwrap_or_default())
+        .ok()
+        .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
+    else {
+        return false;
+    };
+
+    if expires_at < now - SIGNATURE_GRACE {
         return false;
     }
 
@@ -104,12 +134,11 @@ fn s3_date_is_valid(
     true
 }
 
-fn extract_s3_date(all_params: &HashMap<String, String>) -> DateTime<Utc> {
-    let amz_date = all_params.get("x-amz-date").expect("Missing x-amz-date");
+fn extract_s3_date(all_params: &HashMap<String, String>) -> Option<DateTime<Utc>> {
+    let amz_date = all_params.get("x-amz-date")?;
     //  it must be in the ISO 8601 basic YYYYMMDD'T'HHMMSS'Z' format. Z stands for UTC time.
-    let naive = NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
-        .expect("Invalid x-amz-date format");
-    DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+    let naive = NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ").ok()?;
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
 }
 
 fn extract_expires_in(all_params: &HashMap<String, String>) -> Option<Duration> {
@@ -154,7 +183,7 @@ fn presigned_url(all_params: &HashMap<String, String>) -> bool {
 /// `x-amz-content-sha256` is tolerated unsigned, as S3 does.
 pub fn unsigned_amz_headers(request: &HttpRequest) -> Vec<String> {
     let all_params = extract_query_and_header_params(request);
-    let signed = signed_header_names(&all_params);
+    let signed = signed_header_names(&all_params).unwrap_or_default();
 
     request
         .headers()
@@ -166,31 +195,28 @@ pub fn unsigned_amz_headers(request: &HttpRequest) -> Vec<String> {
         .collect()
 }
 
-fn signed_header_names(all_params: &HashMap<String, String>) -> Vec<String> {
+fn signed_header_names(all_params: &HashMap<String, String>) -> Option<Vec<String>> {
     let header_list = if presigned_url(all_params) {
-        all_params
-            .get("x-amz-signedheaders")
-            .expect("Missing x-amz-signedheaders")
-            .as_str()
+        all_params.get("x-amz-signedheaders")?.as_str()
     } else {
         all_params
-            .get("authorization")
-            .expect("Missing Authorization header")
+            .get("authorization")?
             .split(',')
-            .find(|part| part.trim().starts_with("SignedHeaders="))
-            .expect("Missing SignedHeaders in Authorization header")
+            .find(|part| part.trim().starts_with("SignedHeaders="))?
             .trim()
             .trim_start_matches("SignedHeaders=")
     };
 
-    header_list.split(';').map(|h| h.to_lowercase()).collect()
+    Some(header_list.split(';').map(|h| h.to_lowercase()).collect())
 }
 
-fn extract_signed_pairs(all_params: &HashMap<String, String>) -> Vec<(String, String)> {
-    signed_header_names(all_params)
+fn extract_signed_pairs(all_params: &HashMap<String, String>) -> Option<Vec<(String, String)>> {
+    let pairs = signed_header_names(all_params)?
         .into_iter()
         .filter_map(|h| all_params.get(&h).map(|v| (h, v.clone())))
-        .collect()
+        .collect();
+
+    Some(pairs)
 }
 
 fn extract_signature(s3_params: &HashMap<String, String>) -> Option<String> {
@@ -304,6 +330,81 @@ mod tests {
                 uri
             );
         }
+    }
+
+    // presigned_put with an empty segment in its path: S3 reads it as
+    // another key, so the signature must not carry over.
+    #[test]
+    fn a_signature_does_not_hold_for_a_path_with_an_added_empty_segment() {
+        let uri = "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711//test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+
+        let request = TestRequest::put()
+            .uri(uri)
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251113T155445Z");
+
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
+    }
+
+    // presigned_put on other spellings of its path. The upstream URL is
+    // built from the path as received: a spelling that only resolves to the
+    // signed path may lead somewhere else.
+    #[test]
+    fn a_signature_holds_for_the_path_as_received_only() {
+        let signed = "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+        let now = to_utc_datetime("20251113T155445Z");
+
+        for spelling in [
+            "/upstream/../upstream/drive-media-storage/",
+            "/upstream/drive-media-storage/./",
+            "/upstream/drive-media-storage/other/../",
+            "/upstream/drive-media-storage\\",
+        ] {
+            let request = TestRequest::put()
+                .uri(&signed.replace("/upstream/drive-media-storage/", spelling))
+                .insert_header(("host", "localhost:4444"))
+                .insert_header(("x-amz-acl", "private"))
+                .to_http_request();
+
+            assert!(
+                !is_signature_valid_with_date(&request, &config(), now),
+                "{}",
+                spelling
+            );
+        }
+    }
+
+    // presigned_put with the parameters of its signature sent as headers:
+    // the query no longer shows a presigned URL, which the write-once guard
+    // relies on. The signature still computes, the unsigned headers do not
+    // pass.
+    #[test]
+    fn presigned_parameters_moved_to_headers_are_reported_unsigned() {
+        let request = TestRequest::put()
+            .uri("/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt")
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .insert_header(("x-amz-algorithm", "AWS4-HMAC-SHA256"))
+            .insert_header((
+                "x-amz-signature",
+                "1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef",
+            ))
+            .insert_header((
+                "x-amz-credential",
+                "an_access_key/20251113/eu-west-1/s3/aws4_request",
+            ))
+            .insert_header(("x-amz-date", "20251113T155445Z"))
+            .insert_header(("x-amz-expires", "60"))
+            .insert_header(("x-amz-signedheaders", "host;x-amz-acl"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251113T155445Z");
+
+        assert!(is_signature_valid_with_date(&request, &config(), now));
+        assert!(!unsigned_amz_headers(&request).is_empty());
     }
 
     #[test]
@@ -500,5 +601,74 @@ mod tests {
         let now = to_utc_datetime("20251201T073226Z");
 
         assert!(is_signature_valid_with_date(&request, &config(), now));
+    }
+
+    const NOW: &str = "20251113T155445Z";
+
+    fn presigned_is_valid(query: &str) -> bool {
+        let request = TestRequest::put()
+            .uri(&format!("/upstream/bucket/key?{}", query))
+            .insert_header(("host", "localhost:4444"))
+            .to_http_request();
+
+        is_signature_valid_with_date(&request, &config(), to_utc_datetime(NOW))
+    }
+
+    fn authorization_is_valid(authorization: &str, date: Option<&str>) -> bool {
+        let mut request = TestRequest::get()
+            .uri("/upstream/bucket/key")
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("authorization", authorization));
+        if let Some(date) = date {
+            request = request.insert_header(("x-amz-date", date));
+        }
+
+        is_signature_valid_with_date(&request.to_http_request(), &config(), to_utc_datetime(NOW))
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_date_does_not_validate() {
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-signedheaders=host"
+        ));
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-signedheaders=host&x-amz-date=yesterday"
+        ));
+        assert!(!authorization_is_valid(
+            "AWS4-HMAC-SHA256 Credential=an_access_key/20251113/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=abc",
+            None
+        ));
+    }
+
+    #[test]
+    fn missing_signed_headers_do_not_validate() {
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-date=20251113T155445Z"
+        ));
+        assert!(!authorization_is_valid(
+            "AWS4-HMAC-SHA256 Credential=an_access_key/20251113/eu-west-1/s3/aws4_request, Signature=abc",
+            Some(NOW)
+        ));
+    }
+
+    #[test]
+    fn an_expiry_beyond_the_calendar_does_not_validate() {
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-signedheaders=host&x-amz-date=20251113T155445Z&x-amz-expires=18446744073709551615"
+        ));
+    }
+
+    #[test]
+    fn a_signed_name_that_cannot_be_a_header_does_not_validate() {
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-date=20251113T155445Z&x-amz-signedheaders=a%20b&a%20b=1"
+        ));
+    }
+
+    #[test]
+    fn a_signed_value_that_cannot_be_a_header_does_not_validate() {
+        assert!(!presigned_is_valid(
+            "x-amz-signature=abc&x-amz-date=20251113T155445Z&x-amz-signedheaders=nul&nul=%00"
+        ));
     }
 }

@@ -130,9 +130,6 @@ produit, pas seulement un correctif.
   transformation. Une liste blanche de méthodes est envisageable.
 - Une URL présignée reste acceptée 15 minutes après son expiration, et
   aucune durée maximale n'est imposée à `x-amz-expires`.
-- Le parseur de signature suppose des en-têtes bien formés (`expect` sur
-  `x-amz-date`, `SignedHeaders`). Une valeur malformée provoque un panic au
-  lieu d'une 400.
 - Les endpoints `/local` n'ont pas d'authentification propre (voir
   l'exigence de déploiement ci-dessus).
 

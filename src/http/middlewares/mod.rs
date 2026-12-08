@@ -85,11 +85,15 @@ pub async fn ensure_write_once(
 // Dot segments are resolved before decoding, by url::Url, where an encoded
 // slash does not separate segments. The key is decoded, so it is logged with
 // `{:?}`: a decoded control character must not reach the log as is.
+// url::Url reads a raw backslash as a slash and leaves an encoded one alone:
+// both are keyed as a slash, so that the two spellings cannot part.
 fn normalized_path(uri: &Uri) -> String {
     let path = Url::parse(&format!("http://ds-proxy{}", uri.path()))
         .map(|url| url.path().to_owned())
         .unwrap_or_else(|_| uri.path().to_owned());
-    percent_decode_str(&path).decode_utf8_lossy().into_owned()
+    percent_decode_str(&path)
+        .decode_utf8_lossy()
+        .replace('\\', "/")
 }
 
 pub async fn verify_s3_signature(
@@ -163,6 +167,14 @@ mod tests {
                 spelling
             );
         }
+    }
+
+    #[test]
+    fn a_backslash_written_raw_or_encoded_shares_one_write_once_lock() {
+        assert_eq!(
+            lock_key("/upstream/v1/AUTH_project/container/folder\\document.pdf"),
+            lock_key("/upstream/v1/AUTH_project/container/folder%5Cdocument.pdf"),
+        );
     }
 
     #[test]
