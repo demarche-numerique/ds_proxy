@@ -1,11 +1,18 @@
 extern crate ds_proxy;
 
-use actix_web::HttpResponse;
-use actix_web::guard::Get;
+use actix_web::guard::{Get, Put};
+use actix_web::middleware::from_fn;
+use actix_web::rt::time::{sleep, timeout};
 use actix_web::web::resource;
+use actix_web::{App, HttpResponse, HttpServer, web};
 use ds_proxy::http::middlewares::ensure_write_once;
 use ds_proxy::redis_config::RedisConfig;
+use ds_proxy::write_once_service::WriteOnceService;
+use std::net::SocketAddr;
 use std::thread;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use url::Url;
 mod helpers;
 pub use helpers::*;
@@ -27,6 +34,74 @@ pub async fn mock_bad_gateway() -> Result<HttpResponse, actix_web::Error> {
     Err(actix_web::error::ErrorBadGateway("upstream unreachable"))
 }
 
+// Like the storage, answers once it has the whole body.
+pub async fn mock_upload(_body: web::Bytes) -> HttpResponse {
+    HttpResponse::Ok().finish()
+}
+
+// Takes the whole body and never answers.
+pub async fn mock_stalled_upload(_body: web::Bytes) -> HttpResponse {
+    std::future::pending().await
+}
+
+const PRESIGNED: &str = "?X-Amz-Expires=60&X-Amz-Signature=abc";
+
+// Client disconnects only reach the middleware through a real connection.
+fn start_upload_server(redis_pool: deadpool_redis::Pool) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())))
+            .service(
+                resource("/upload")
+                    .guard(Put())
+                    .wrap(from_fn(ensure_write_once))
+                    .to(mock_upload),
+            )
+            .service(
+                resource("/stalled")
+                    .guard(Put())
+                    .wrap(from_fn(ensure_write_once))
+                    .to(mock_stalled_upload),
+            )
+    })
+    .workers(1)
+    .listen(listener)
+    .unwrap()
+    .run();
+    actix_web::rt::spawn(server);
+    address
+}
+
+// Sends `sent` bytes of a `length` byte body, then resets the connection.
+async fn put_then_reset(address: SocketAddr, path: &str, length: usize, sent: usize) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "PUT {}{} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        path, PRESIGNED, length
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&vec![b'a'; sent]).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    stream.set_zero_linger().unwrap();
+}
+
+async fn put_status(address: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "PUT {}{} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\naaaaa",
+        path, PRESIGNED
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .expect("no response")
+        .unwrap();
+    response[9..12].to_string()
+}
+
 fn launch_redis_with_delay() -> ChildGuard {
     let redis = launch_redis(PrintServerLogs::No);
     thread::sleep(std::time::Duration::from_secs(4));
@@ -37,9 +112,9 @@ fn launch_redis_with_delay() -> ChildGuard {
 mod tests {
 
     use super::*;
-    use actix_web::{App, middleware::from_fn, test, web};
+    use actix_web::test;
     use deadpool_redis::redis::AsyncCommands;
-    use ds_proxy::{redis_utils::configure_redis_pool, write_once_service::WriteOnceService};
+    use ds_proxy::redis_utils::configure_redis_pool;
 
     #[actix_web::test]
     #[serial(servers)]
@@ -373,5 +448,42 @@ mod tests {
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), 302);
         }
+    }
+
+    // The client resets the connection before sending its whole body: nothing
+    // was stored, so the same presigned URL must work when replayed.
+    #[actix_web::test]
+    #[serial(servers)]
+    async fn test_ensure_write_once_unlocks_when_the_client_aborts_its_upload() {
+        let _redis_process = launch_redis_with_delay();
+        let config = RedisConfig {
+            url: Url::parse("redis://127.0.0.1:5555").unwrap(),
+            ..RedisConfig::default()
+        };
+        let address = start_upload_server(configure_redis_pool(config).await);
+
+        put_then_reset(address, "/upload", 10, 5).await;
+        sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(put_status(address, "/upload").await, "200");
+    }
+
+    // The client resets the connection after sending its whole body, before
+    // the upstream answered: the object may have been stored, so the URL
+    // must stay spent.
+    #[actix_web::test]
+    #[serial(servers)]
+    async fn test_ensure_write_once_stays_locked_when_the_client_aborts_after_its_body() {
+        let _redis_process = launch_redis_with_delay();
+        let config = RedisConfig {
+            url: Url::parse("redis://127.0.0.1:5555").unwrap(),
+            ..RedisConfig::default()
+        };
+        let address = start_upload_server(configure_redis_pool(config).await);
+
+        put_then_reset(address, "/stalled", 10, 10).await;
+        sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(put_status(address, "/stalled").await, "403");
     }
 }
