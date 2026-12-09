@@ -18,7 +18,6 @@ use percent_encoding::percent_decode_str;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::task::Poll;
-use url::Url;
 
 pub async fn ensure_write_once(
     mut req: ServiceRequest,
@@ -138,22 +137,37 @@ fn signal_end(payload: Payload, ended: Rc<Cell<bool>>) -> Payload {
     }
 }
 
-// The lock must hold on the object the request actually addresses. Swift
-// decodes the path before it checks a TempURL and before it resolves the
-// object, so every percent-encoded spelling of a name passes the same
-// signature: key the lock on the decoded path, `%2F` included, decoded once.
-// Dot segments are resolved before decoding, by url::Url, where an encoded
-// slash does not separate segments. The key is decoded, so it is logged with
-// `{:?}`: a decoded control character must not reach the log as is.
-// url::Url reads a raw backslash as a slash and leaves an encoded one alone:
-// both are keyed as a slash, so that the two spellings cannot part.
+// The lock must hold on the object the request addresses. S3 and Swift, and
+// OpenIO's S3 API, identify an object by the request path decoded once, byte
+// for byte: `%2F` becomes a slash, but dot segments and backslashes stay
+// literal and nothing else is normalized. A Swift TempURL is signed over that
+// decoded path, so every spelling that decodes alike reaches one object and
+// must share one lock. The key is decoded, hence logged with `{:?}`: a decoded
+// control character must not reach the log as is.
+//
+// Why this normalization, backend by backend (verified in these sources):
+// - S3 keys are opaque UTF-8 in a flat namespace, `/` is only a convention,
+//   and S3 does not resolve `.`/`..` (section "Period-only path segments"):
+//   https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+// - S3 URI-encodes each path byte once, so a slash kept in the key stays part
+//   of the signed path:
+//   https://docs.aws.amazon.com/AWSJavaSDK/latest/javadoc/com/amazonaws/services/s3/internal/AWSS3V4Signer.html
+// - Swift splits PATH_INFO on `/` only, with no dot or backslash handling
+//   (split_path), and signs the TempURL HMAC over that same decoded path:
+//   https://github.com/openstack/swift/blob/8f86452ed3b4eb127b9a585bc4af7c58658adfbc/swift/common/utils/base.py#L85-L131
+//   https://github.com/openstack/swift/blob/8f86452ed3b4eb127b9a585bc4af7c58658adfbc/swift/common/middleware/tempurl.py#L759-L785
+// - OpenIO's S3 gateway keeps the signed raw path (RAW_PATH_INFO) apart from
+//   the decoded PATH_INFO it derives the object from, as this proxy does:
+//   https://github.com/open-io/swift3/blob/3b531903dc3c6641300d043f072e9aae28eeb33a/swift3/request.py#L312-L316
+// Decoding the path exactly once follows from these (the backends act on the
+// already percent-decoded WSGI path); none states it in one quotable line.
+// Confirmed live against two independent S3 implementations: `%2F` decodes to a
+// slash (same object), while dot segments, a backslash (raw or `%5C`), empty
+// segments and NFC vs NFD byte sequences each stay a distinct object.
 fn normalized_path(uri: &Uri) -> String {
-    let path = Url::parse(&format!("http://ds-proxy{}", uri.path()))
-        .map(|url| url.path().to_owned())
-        .unwrap_or_else(|_| uri.path().to_owned());
-    percent_decode_str(&path)
+    percent_decode_str(uri.path())
         .decode_utf8_lossy()
-        .replace('\\', "/")
+        .into_owned()
 }
 
 pub async fn verify_s3_signature(
@@ -246,6 +260,41 @@ mod tests {
         assert_eq!(
             lock_key("/upstream/v1/AUTH_project/container/x%2F..%2Fdocument.pdf"),
             "/upstream/v1/AUTH_project/container/x/../document.pdf"
+        );
+    }
+
+    #[test]
+    fn a_backslash_before_dot_segments_shares_one_write_once_lock() {
+        for spelling in [
+            "/upstream/v1/AUTH_project/container/a\\..\\b",
+            "/upstream/v1/AUTH_project/container/a%5C..%5Cb",
+        ] {
+            assert_eq!(
+                lock_key(spelling),
+                "/upstream/v1/AUTH_project/container/a\\..\\b",
+                "{} has its own lock",
+                spelling
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_objects_keep_distinct_locks() {
+        assert_eq!(
+            lock_key("/upstream/v1/AUTH_project/container/a/../b"),
+            "/upstream/v1/AUTH_project/container/a/../b"
+        );
+        assert_ne!(
+            lock_key("/upstream/v1/AUTH_project/container/a/../b"),
+            lock_key("/upstream/v1/AUTH_project/container/b")
+        );
+        assert_eq!(
+            lock_key("/upstream/v1/AUTH_project/container/dir\\obj"),
+            "/upstream/v1/AUTH_project/container/dir\\obj"
+        );
+        assert_ne!(
+            lock_key("/upstream/v1/AUTH_project/container/dir\\obj"),
+            lock_key("/upstream/v1/AUTH_project/container/dir/obj")
         );
     }
 }

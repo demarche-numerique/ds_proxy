@@ -318,11 +318,13 @@ mod tests {
         );
     }
 
-    // The lock is keyed on the resolved path: dot segments, encoded or not, do
-    // not open a second write on the same object.
+    // The lock is keyed on the path decoded once, as the storage identifies an
+    // object. An encoded byte decodes to the same object and shares its lock; a
+    // literal dot segment is a distinct object, kept apart: S3 and Swift read
+    // dot segments as ordinary name bytes, not as a path to resolve.
     #[actix_web::test]
     #[serial(servers)]
-    async fn test_ensure_write_once_blocks_dot_segment_spellings_of_a_path() {
+    async fn test_ensure_write_once_keys_the_lock_on_the_decoded_path() {
         let _redis_process = launch_redis_with_delay();
 
         let config = RedisConfig {
@@ -346,37 +348,38 @@ mod tests {
                     .del(WriteOnceService::hash_key("/bucket/item/file"))
                     .await
                     .unwrap();
+                let _: () = conn
+                    .del(WriteOnceService::hash_key("/bucket/item/./file"))
+                    .await
+                    .unwrap();
             }
             Err(_err) => panic!("Failed to get Redis connection"),
         }
 
         let app = test::init_service(actix_app).await;
 
-        // First request: should pass and lock the path
+        // First request: passes and locks the object.
         let req = test::TestRequest::get()
             .uri("/bucket/item/file?X-Amz-Expires=60&X-Amz-Signature=abc")
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
 
-        let bypass_attempts = [
-            "/bucket/item/./file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/./item/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/item/%2e/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/item/%2E/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/item/../item/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/item/%2e%2e/item/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-            "/bucket/other/../item/file?X-Amz-Expires=60&X-Amz-Signature=abc",
-        ];
-
-        for uri in bypass_attempts {
-            let req = test::TestRequest::get().uri(uri).to_request();
-            let resp = test::try_call_service(&app, req).await;
-            match resp {
-                Ok(resp) => panic!("Expected 403 for {}, got {}", uri, resp.status()),
-                Err(err) => assert_eq!(err.error_response().status(), 403, "for {}", uri),
-            }
+        // An encoded spelling decodes to the same object and is denied.
+        let req = test::TestRequest::get()
+            .uri("/bucket/item/%66ile?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .to_request();
+        match test::try_call_service(&app, req).await {
+            Ok(resp) => panic!("Expected 403, got {}", resp.status()),
+            Err(err) => assert_eq!(err.error_response().status(), 403),
         }
+
+        // A literal dot segment is a distinct object: its first write passes.
+        let req = test::TestRequest::get()
+            .uri("/bucket/item/./file?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
     }
 
     #[actix_web::test]
