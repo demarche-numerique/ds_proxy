@@ -27,16 +27,31 @@ const PRESIGNED_KEYS: [&str; 4] = [
 const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct PresignedQuery {
+    // the last value of each key, as the signature check reads them
     params: HashMap<String, String>,
+    // every value: Swift reads the first one
+    swift_expiries: Vec<String>,
 }
 
 impl PresignedQuery {
     pub fn parse(query: Option<&str>) -> Self {
-        let params = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        // A semicolon separates pairs too: Python's parse_qs, which Swift
+        // reads a TempURL with, split on it before 3.9.2.
+        let query = query.unwrap_or_default().replace(';', "&");
+        let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
             .map(|(k, v)| (k.to_lowercase(), v.into_owned()))
             .collect();
 
-        PresignedQuery { params }
+        let swift_expiries = pairs
+            .iter()
+            .filter(|(key, _)| key == "temp_url_expires")
+            .map(|(_, value)| value.clone())
+            .collect();
+
+        PresignedQuery {
+            params: pairs.into_iter().collect(),
+            swift_expiries,
+        }
     }
 
     /// True when the query carries an S3 presigned signature/expiry or a
@@ -49,32 +64,46 @@ impl PresignedQuery {
 
     /// How long a write-once lock must hold for this credential: until it
     /// can no longer be replayed, and never less than the default.
+    ///
+    /// Swift reads `temp_url_expires` with Python's `int()`, which takes
+    /// spellings this parser does not: an expiry that cannot be read here
+    /// may still be one Swift accepts, so it gets the longest lock. The
+    /// lock is only kept if the upstream then accepts the write.
     pub fn lock_duration(&self, now: DateTime<Utc>) -> Duration {
-        let remaining = self
-            .expires_at()
-            .and_then(|end| (end - now).to_std().ok())
+        let swift = self
+            .swift_expiries
+            .iter()
+            .map(|value| match parse_swift_expiry(value) {
+                Some(end) => remaining(end, now),
+                None => MAX_LOCK_DURATION,
+            })
+            .max();
+
+        let remaining = swift
+            .or_else(|| self.s3_expires_at().map(|end| remaining(end, now)))
             .unwrap_or_default();
 
         remaining.max(DEFAULT_LOCK_DURATION).min(MAX_LOCK_DURATION)
     }
 
-    /// When the credential stops being accepted, if it can be read: S3
-    /// `x-amz-date + x-amz-expires`, Swift `temp_url_expires` (unix
-    /// timestamp or ISO 8601), both extended by the clock skew the
-    /// signature check tolerates.
-    fn expires_at(&self) -> Option<DateTime<Utc>> {
-        let end = if let Some(expires) = self.params.get("temp_url_expires") {
-            parse_swift_expiry(expires)?
-        } else {
-            let date = self.params.get("x-amz-date")?;
-            let expires_in: u64 = self.params.get("x-amz-expires")?.parse().ok()?;
-            let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
-            let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-            date.checked_add_signed(chrono::TimeDelta::seconds(i64::try_from(expires_in).ok()?))?
-        };
+    /// S3 `x-amz-date + x-amz-expires`, if they can be read.
+    fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
+        let date = self.params.get("x-amz-date")?;
+        let expires_in: u64 = self.params.get("x-amz-expires")?.parse().ok()?;
+        let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
+        let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
 
-        end.checked_add_signed(chrono::TimeDelta::from_std(SIGNATURE_GRACE).ok()?)
+        date.checked_add_signed(chrono::TimeDelta::seconds(i64::try_from(expires_in).ok()?))
     }
+}
+
+/// Time left until `end`, extended by the clock skew the signature check
+/// tolerates.
+fn remaining(end: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (end - now)
+        .to_std()
+        .map(|left| left + SIGNATURE_GRACE)
+        .unwrap_or_default()
 }
 
 fn parse_swift_expiry(value: &str) -> Option<DateTime<Utc>> {
@@ -118,6 +147,57 @@ mod tests {
             "temp_url%5Fexpires=1700000000&temp_url%5Fsig=abc"
         ));
         assert!(presigned("%74emp_url_sig=abc"));
+    }
+
+    // Python's parse_qs, which Swift reads a TempURL with, also split a
+    // query on semicolons before 3.9.2.
+    #[test]
+    fn keys_separated_by_semicolons_are_detected() {
+        assert!(presigned(
+            "filename=a;temp_url_sig=abc;temp_url_expires=1700000000"
+        ));
+        assert_eq!(
+            lock_duration(
+                "filename=a;temp_url_sig=abc;temp_url_expires=1789120000",
+                "20260911T074640Z"
+            ),
+            Duration::from_secs(2 * 3600 + 900)
+        );
+    }
+
+    // Swift reads the expiry with Python's int(), which takes spellings
+    // this parser does not, and reads the first occurrence. Whatever Swift
+    // may have read, the lock must not be shorter.
+    #[test]
+    fn swift_lock_is_never_shorter_than_what_swift_may_read() {
+        // 1789120000 is 2026-09-11T09:46:40Z; asked two hours earlier
+        let now = "20260911T074640Z";
+
+        assert_eq!(
+            lock_duration(
+                "temp_url_sig=abc&temp_url_expires=1789120000&temp_url_expires=1",
+                now
+            ),
+            Duration::from_secs(2 * 3600 + 900)
+        );
+        assert_eq!(
+            lock_duration(
+                "temp_url_sig=abc&temp_url_expires=1&temp_url_expires=1789120000",
+                now
+            ),
+            Duration::from_secs(2 * 3600 + 900)
+        );
+        for unreadable in ["%201789120000", "1_789_120_000", "never"] {
+            assert_eq!(
+                lock_duration(
+                    &format!("temp_url_sig=abc&temp_url_expires={}", unreadable),
+                    now
+                ),
+                MAX_LOCK_DURATION,
+                "{}",
+                unreadable
+            );
+        }
     }
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -185,13 +265,6 @@ mod tests {
             ),
             DEFAULT_LOCK_DURATION
         );
-        assert_eq!(
-            lock_duration(
-                "temp_url_sig=abc&temp_url_expires=never",
-                "20260918T120000Z"
-            ),
-            DEFAULT_LOCK_DURATION
-        );
     }
 
     #[test]
@@ -199,10 +272,7 @@ mod tests {
         let query = "temp_url_sig=abc&temp_url_expires=9999999999";
         assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
         let query = "temp_url_sig=abc&temp_url_expires=99999999999999999999";
-        assert_eq!(
-            lock_duration(query, "20260918T120000Z"),
-            DEFAULT_LOCK_DURATION
-        );
+        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
     }
 
     #[test]
