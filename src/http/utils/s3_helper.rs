@@ -36,8 +36,8 @@ fn sign_request_with_time(
     s3_config: &S3Config,
     time: SystemTime,
 ) -> ClientRequest {
-    let url = Url::parse(&req.get_uri().to_string()).unwrap();
-    req = req.uri(remove_s3_signature_params(url));
+    let signable_uri = url_without_s3_signature(req.get_uri());
+    req = req.uri(signable_uri);
 
     for key in S3_SIGNATURE_RELATED_KEYS.iter() {
         req.headers_mut().remove(*key);
@@ -82,6 +82,19 @@ pub fn upstream_host(uri: &Uri) -> String {
     match uri.port() {
         Some(port) => format!("{}:{}", host, port.as_str()),
         None => host.to_string(),
+    }
+}
+
+// Keep the path verbatim, never through `url::Url` (which resolves dot segments
+// and reads a backslash as a slash); mirrors verify_signature::url_without_signature.
+fn url_without_s3_signature(uri: &Uri) -> String {
+    let cleaned = remove_s3_signature_params(Url::parse(&uri.to_string()).unwrap());
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
+
+    match cleaned.split_once('?') {
+        Some((_, query)) => format!("{scheme}://{authority}{}?{}", uri.path(), query),
+        None => format!("{scheme}://{authority}{}", uri.path()),
     }
 }
 
@@ -153,6 +166,25 @@ mod tests {
         assert_eq!(
             signed.headers().get("host"),
             Some(&"s3-eu-west-1.amazonaws.com:1234".parse().unwrap())
+        );
+    }
+
+    // A key with a dot segment is a distinct object for the storage: S3 and
+    // Swift keep `.` and `..` literal, they do not resolve them. The re-signed
+    // request must address the path as received, not a url::Url-resolved
+    // spelling of it, or the proxy forwards to — and signs for — a different
+    // object than the one whose signature it verified and whose write-once lock
+    // it took.
+    #[test]
+    fn test_sign_request_keeps_dot_segments_verbatim() {
+        let uri = "https://s3-eu-west-1.amazonaws.com/bucket/a/../b";
+        let request = awc::Client::new().put(uri);
+
+        let signed = sign_request(request, &config());
+
+        assert_eq!(
+            signed.get_uri().to_string(),
+            "https://s3-eu-west-1.amazonaws.com/bucket/a/../b"
         );
     }
 
