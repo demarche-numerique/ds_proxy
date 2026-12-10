@@ -2,6 +2,7 @@ use super::s3_config::S3Config;
 use super::{args, keyring::Keyring, keyring_utils::load_keyring};
 use crate::redis_config::RedisConfig;
 use actix_web::HttpRequest;
+use actix_web::http::Uri;
 use awc::ClientRequest;
 use aws_credential_types::Credentials;
 use std::any::type_name;
@@ -364,14 +365,17 @@ impl HttpConfig {
         match connect {
             None => upstream_url.to_string(),
             Some(connect) => {
-                let mut url = Url::parse(upstream_url).expect("upstream url should be valid");
-                url.set_scheme(connect.scheme())
-                    .expect("connect scheme should be valid");
-                url.set_host(connect.host_str())
-                    .expect("connect host should be valid");
-                url.set_port(connect.port_or_known_default())
-                    .expect("connect port should be valid");
-                let url = url.to_string();
+                // Keep path and query verbatim (not via `url::Url`). `port()`
+                // keeps an explicit port and omits a default one, as the previous
+                // `url::Url` form did.
+                let uri = Uri::from_str(upstream_url).expect("upstream url should be valid");
+                let host = connect.host_str().unwrap_or_default();
+                let authority = match connect.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+                let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+                let url = format!("{}://{}{}", connect.scheme(), authority, path_and_query);
                 log::debug!("Created connection url: {}", url);
                 url
             }
@@ -550,6 +554,15 @@ mod tests {
         assert_eq!(
             connected.connection_url(upstream),
             "http://192.168.33.70:8006/bucket/file?x=1"
+        );
+
+        // A dot segment in the key is a distinct object for the storage; the
+        // dialed request is signed on the path as received, so swapping the
+        // connect target must not resolve the path either.
+        let dotted = "https://s3.sbg.io.cloud.ovh.net/bucket/a/../b?x=1";
+        assert_eq!(
+            connected.connection_url(dotted),
+            "http://192.168.33.70:8006/bucket/a/../b?x=1"
         );
 
         // A connect target without explicit port falls back to the scheme default.
