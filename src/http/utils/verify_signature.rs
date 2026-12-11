@@ -5,9 +5,9 @@ use aws_sigv4::http_request::SignableRequest;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashMap;
 use std::time::Duration;
-use url::Url;
+use url::form_urlencoded;
 
-use crate::http::utils::s3_helper::remove_s3_signature_params;
+use crate::http::utils::s3_helper::path_and_query_without_s3_signature;
 use crate::s3_config::S3Config;
 
 /// Clock skew tolerated around a signature's validity window, on both ends.
@@ -84,31 +84,16 @@ fn is_signature_valid_with_date(
         && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes())
 }
 
-/// The request line as the proxy received it, which the rest of the proxy
-/// reads too. Never `HttpRequest::full_url()`: its scheme and host come from
-/// request headers, unchecked. The authority is a placeholder: aws-sigv4
-/// reads it only when it is handed no signed Host header, and no header the
-/// client sent may then stand in for it.
-fn request_url(uri: &Uri) -> Url {
-    let path_and_query = uri
-        .path_and_query()
-        .expect("a request routed under /upstream has a path");
-    Url::parse(&format!("http://ds-proxy{}", path_and_query))
-        .expect("a request target parses under a fixed authority")
-}
-
-/// What the client signed: the path exactly as received, and the query
-/// without the parameters of the signature itself. The path does not go
-/// through `url::Url`, which resolves dot segments and reads a backslash as
-/// a slash: the upstream URL is built from the path as received, so a
-/// signature must not hold for a spelling that only resolves to it.
+/// What the client signed: the request line as received, without the
+/// parameters of the signature itself. Never `HttpRequest::full_url()`: its
+/// scheme and host come from request headers, unchecked. The authority is a
+/// placeholder: aws-sigv4 reads it only when it is handed no signed Host
+/// header, and no header the client sent may then stand in for it.
 fn url_without_signature(uri: &Uri) -> String {
-    let cleaned = remove_s3_signature_params(request_url(uri));
-
-    match cleaned.split_once('?') {
-        Some((_, query)) => format!("http://ds-proxy{}?{}", uri.path(), query),
-        None => format!("http://ds-proxy{}", uri.path()),
-    }
+    format!(
+        "http://ds-proxy{}",
+        path_and_query_without_s3_signature(uri)
+    )
 }
 
 fn s3_date_is_valid(
@@ -149,8 +134,8 @@ fn extract_expires_in(all_params: &HashMap<String, String>) -> Option<Duration> 
 }
 
 fn extract_query_and_header_params(request: &HttpRequest) -> HashMap<String, String> {
-    let mut params: HashMap<String, String> = request_url(request.uri())
-        .query_pairs()
+    let query = request.uri().query().unwrap_or_default();
+    let mut params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.to_lowercase(), v.to_string()))
         .collect();
 
@@ -612,6 +597,15 @@ mod tests {
             .to_http_request();
 
         is_signature_valid_with_date(&request, &config(), to_utc_datetime(NOW))
+    }
+
+    // Signature computed by the SigV4 specification over the canonical query
+    // p=a%20b&q=~&uploads=, as an SDK signs it.
+    #[test]
+    fn a_presigned_url_validates_with_the_other_pairs_as_sent() {
+        assert!(presigned_is_valid(
+            "uploads&p=a%20b&&q=%7E&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&X-Amz-Date=20251113T155445Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=86c632cb4577dc8fb25033a3684d3b4036c56f17765ed7ab3414d4d21b6e9352"
+        ));
     }
 
     fn authorization_is_valid(authorization: &str, date: Option<&str>) -> bool {

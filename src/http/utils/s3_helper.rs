@@ -2,7 +2,7 @@ use actix_web::http::Uri;
 use awc::ClientRequest;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use std::time::SystemTime;
-use url::Url;
+use url::form_urlencoded;
 
 use crate::s3_config::S3Config;
 
@@ -85,31 +85,35 @@ pub fn upstream_host(uri: &Uri) -> String {
     }
 }
 
-// Keep the path verbatim, never through `url::Url` (which resolves dot segments
-// and reads a backslash as a slash); mirrors verify_signature::url_without_signature.
 fn url_without_s3_signature(uri: &Uri) -> String {
-    let cleaned = remove_s3_signature_params(Url::parse(&uri.to_string()).unwrap());
     let scheme = uri.scheme_str().unwrap_or("https");
     let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
 
-    match cleaned.split_once('?') {
-        Some((_, query)) => format!("{scheme}://{authority}{}?{}", uri.path(), query),
-        None => format!("{scheme}://{authority}{}", uri.path()),
-    }
+    format!(
+        "{scheme}://{authority}{}",
+        path_and_query_without_s3_signature(uri)
+    )
 }
 
-pub fn remove_s3_signature_params(url: Url) -> String {
-    let mut cleaned_url = url.clone();
-    cleaned_url.set_query(None);
+/// The path and query as received, less the pairs of the signature itself.
+/// Neither goes through `url::Url`: the kept pairs keep their bytes, and
+/// only the key of each pair is decoded, to be recognised.
+pub fn path_and_query_without_s3_signature(uri: &Uri) -> String {
+    let kept: Vec<&str> = uri
+        .query()
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|pair| {
+            form_urlencoded::parse(pair.as_bytes())
+                .all(|(k, _)| !S3_SIGNATURE_RELATED_KEYS.contains(&k.to_lowercase().as_str()))
+        })
+        .collect();
 
-    let kept_pairs = url
-        .query_pairs()
-        .filter(|(k, _)| !S3_SIGNATURE_RELATED_KEYS.contains(&k.as_ref().to_lowercase().as_str()));
-    for (k, v) in kept_pairs {
-        cleaned_url.query_pairs_mut().append_pair(&k, &v);
+    if kept.is_empty() {
+        uri.path().to_string()
+    } else {
+        format!("{}?{}", uri.path(), kept.join("&"))
     }
-
-    cleaned_url.to_string()
 }
 
 #[cfg(test)]
@@ -185,6 +189,19 @@ mod tests {
         assert_eq!(
             signed.get_uri().to_string(),
             "https://s3-eu-west-1.amazonaws.com/bucket/a/../b"
+        );
+    }
+
+    #[test]
+    fn test_sign_request_keeps_the_other_query_params_verbatim() {
+        let uri = "https://s3-eu-west-1.amazonaws.com/bucket/key?uploads&p=a%20b;c&&X-Amz-Signature=abc&q=%7E";
+        let request = awc::Client::new().post(uri);
+
+        let signed = sign_request(request, &config());
+
+        assert_eq!(
+            signed.get_uri().to_string(),
+            "https://s3-eu-west-1.amazonaws.com/bucket/key?uploads&p=a%20b;c&&q=%7E"
         );
     }
 

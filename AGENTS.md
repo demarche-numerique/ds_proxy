@@ -81,14 +81,19 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    (`req.uri()`), dont le verrou write-once et l'URL amont sont aussi tirés,
    jamais sur une URL reconstruite à partir d'en-têtes (`Host`, `Forwarded`,
    `X-Forwarded-*`). `verify_s3_signature`, `is_signature_valid`,
-   `request_url`.
+   `url_without_signature`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
 3. **Le proxy ne re-signe que ce que le client a signé.** Tout en-tête
    `x-amz-*` absent de `SignedHeaders` est refusé en 403, comme le fait S3
    (`x-amz-content-sha256` toléré). Sans cela, la re-signature avec les
    credentials du proxy donnerait du poids à un en-tête que personne n'a
-   autorisé. `unsigned_amz_headers`, `sign_request` (préfixe `x-amz-`).
-   Tests : `tests/unsigned_amz_headers.rs`, `verify_signature.rs`.
+   autorisé. La query relayée est celle que le client a envoyée, octet pour
+   octet, moins les paires dont la clé figure dans
+   `S3_SIGNATURE_RELATED_KEYS` (signature et sommes de contrôle).
+   `unsigned_amz_headers`,
+   `sign_request` (préfixe `x-amz-`), `path_and_query_without_s3_signature`.
+   Tests : `tests/unsigned_amz_headers.rs`, `verify_signature.rs`,
+   `s3_helper.rs`.
 4. **L'hôte amont ne dépend jamais de la requête.** L'URL amont est une
    concaténation `base + chemin brut`, jamais un `Url::join`, pour qu'aucune
    forme de chemin ne puisse changer de schéma, d'hôte ou de port.
