@@ -1,0 +1,9 @@
+201A
+GET /upstream/v1/AUTH_project/container/legacy.txt?temp_url_sig=da39a3ee5e6b4b0d3255bfef95601890afd80709&temp_url_expires=1763052885
+host: localhost:4444
+range: bytes=0-3,8-9
+--
+
+--
+un objet stocke en clair
+--

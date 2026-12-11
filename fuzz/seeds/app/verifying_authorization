@@ -1,0 +1,11 @@
+007A
+GET /upstream/drive-media-storage?list-type=2&encoding-type=url
+host: localhost:4444
+x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+x-amz-date: 20251113T155445Z
+authorization: AWS4-HMAC-SHA256 Credential=fuzz_proxy_key/20251113/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=a493bc79221f7402ed31bc65a23f1c4b4398e9c97d234d0c298f9822496b6a20
+--
+
+--
+stocke
+--
