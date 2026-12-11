@@ -7,8 +7,9 @@ use actix_web::guard::{Get, Put};
 use actix_web::{
     App, HttpServer, middleware,
     middleware::from_fn,
-    web::{Data, resource, scope},
+    web::{Data, ServiceConfig, resource, scope},
 };
+use deadpool_redis::Pool;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -28,54 +29,9 @@ pub async fn main(config: HttpConfig) -> std::io::Result<()> {
     };
 
     let mut server = HttpServer::new(move || {
-        let mut awc_connector = awc::Connector::new().timeout(config.backend_connection_timeout); // max time to connect to remote host including dns name resolution
-        if config.bypass_ssl_certificate_check {
-            let mut ssl_builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            ssl_builder.set_verify(SslVerifyMode::NONE);
-            let ssl_connector = ssl_builder.build();
-            awc_connector = awc_connector.openssl(ssl_connector);
-        }
-        let mut app = App::new()
-            .app_data(Data::new(
-                awc::Client::builder()
-                    .connector(awc_connector)
-                    .timeout(RESPONSE_TIMEOUT) // the total time before a response must be received
-                    // a redirect from the upstream is refused by the handlers, never followed
-                    .disable_redirects()
-                    .finish(),
-            ))
-            .app_data(Data::new(config.clone()))
+        App::new()
             .wrap(access_log())
-            .service(resource("/ping").guard(Get()).to(ping))
-            .service({
-                let scope = scope("/upstream")
-                    .service(resource("").guard(Get()).to(fetch)) // for ex: used for listing bucket  (?list-type=2&encoding-type=url)
-                    .service(resource("{name}*").guard(Get()).to(fetch));
-
-                let upstream_put = resource("{name}*").guard(Put()).to(forward);
-
-                let scope = if config.write_once {
-                    scope.service(upstream_put.wrap(from_fn(ensure_write_once)))
-                } else {
-                    scope.service(upstream_put)
-                }
-                .service(resource("{name}*").to(simple_proxy));
-
-                scope.wrap(from_fn(verify_s3_signature))
-            })
-            .service(
-                scope("/local")
-                    .service(resource("encrypt/{name}").guard(Put()).to(encrypt_to_file))
-                    .service(resource("encrypt/{name}").guard(Get()).to(fetch_file)),
-            );
-
-        if config.write_once {
-            app = app.app_data(Data::new(WriteOnceService::new(
-                redis_pool.clone().unwrap(),
-            )));
-        }
-
-        app
+            .configure(routes(config.clone(), redis_pool.clone()))
     })
     .keep_alive(actix_web::http::KeepAlive::Disabled)
     .auto_h2c(false);
@@ -102,6 +58,55 @@ pub async fn main(config: HttpConfig) -> std::io::Result<()> {
     }
 
     server.run().await
+}
+
+pub fn routes(config: HttpConfig, redis_pool: Option<Pool>) -> impl FnOnce(&mut ServiceConfig) {
+    move |app| {
+        let mut awc_connector = awc::Connector::new().timeout(config.backend_connection_timeout); // max time to connect to remote host including dns name resolution
+        if config.bypass_ssl_certificate_check {
+            let mut ssl_builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            ssl_builder.set_verify(SslVerifyMode::NONE);
+            let ssl_connector = ssl_builder.build();
+            awc_connector = awc_connector.openssl(ssl_connector);
+        }
+
+        app.app_data(Data::new(
+            awc::Client::builder()
+                .connector(awc_connector)
+                .timeout(RESPONSE_TIMEOUT) // the total time before a response must be received
+                // a redirect from the upstream is refused by the handlers, never followed
+                .disable_redirects()
+                .finish(),
+        ))
+        .service(resource("/ping").guard(Get()).to(ping))
+        .service({
+            let scope = scope("/upstream")
+                .service(resource("").guard(Get()).to(fetch)) // for ex: used for listing bucket  (?list-type=2&encoding-type=url)
+                .service(resource("{name}*").guard(Get()).to(fetch));
+
+            let upstream_put = resource("{name}*").guard(Put()).to(forward);
+
+            let scope = if config.write_once {
+                scope.service(upstream_put.wrap(from_fn(ensure_write_once)))
+            } else {
+                scope.service(upstream_put)
+            }
+            .service(resource("{name}*").to(simple_proxy));
+
+            scope.wrap(from_fn(verify_s3_signature))
+        })
+        .service(
+            scope("/local")
+                .service(resource("encrypt/{name}").guard(Put()).to(encrypt_to_file))
+                .service(resource("encrypt/{name}").guard(Get()).to(fetch_file)),
+        );
+
+        if config.write_once {
+            app.app_data(Data::new(WriteOnceService::new(redis_pool.unwrap())));
+        }
+
+        app.app_data(Data::new(config));
+    }
 }
 
 // The default access log prints the request line with its query string,
