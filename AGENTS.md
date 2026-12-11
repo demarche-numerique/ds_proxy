@@ -80,9 +80,14 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    présignée. La signature se vérifie sur la ligne de requête reçue
    (`req.uri()`), dont le verrou write-once et l'URL amont sont aussi tirés,
    jamais sur une URL reconstruite à partir d'en-têtes (`Host`, `Forwarded`,
-   `X-Forwarded-*`). `verify_s3_signature`, `is_signature_valid`,
-   `request_url`.
+   `X-Forwarded-*`). Le chemin entre dans la signature tel qu'il est écrit,
+   sans résolution des segments `.` et `..`, sans fusion des segments vides
+   et sans passer par `url::Url` : une signature ne vaut pas pour une autre
+   graphie du chemin signé. `verify_s3_signature`, `is_signature_valid`,
+   `url_without_signature`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
+   Fuzz : `signature`, `presigned_scope`, `presigned_rewrite`,
+   `presigned_any`, `presigned_expiry`.
 3. **Le proxy ne re-signe que ce que le client a signé.** Tout en-tête
    `x-amz-*` absent de `SignedHeaders` est refusé en 403, comme le fait S3
    (`x-amz-content-sha256` toléré). Sans cela, la re-signature avec les
