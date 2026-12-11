@@ -1,0 +1,5 @@
+PUT /upstream/bucket/folder/a%2Fb/document.pdf
+PUT /upstream/bucket/folder/a/b/document.pdf
+list-type=2
+
+content-type: application/pdf

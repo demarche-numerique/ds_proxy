@@ -1,0 +1,85 @@
+// Presigned URLs as the application issues them, and what they stand for.
+
+use actix_web::HttpRequest;
+use aws_sigv4::http_request::{SignableBody, SignableRequest};
+use ds_proxy::config::create_upstream_url;
+use ds_proxy::http::middlewares::normalized_path;
+use ds_proxy::http::utils::presigned::PresignedQuery;
+use ds_proxy::http::utils::s3_helper::remove_s3_signature_params;
+use ds_proxy::http::utils::verify_signature::{is_signature_valid_with_date, unsigned_amz_headers};
+use std::time::Duration;
+use url::Url;
+use url::form_urlencoded::Serializer;
+
+use crate::{now, request, s3_config};
+
+// The presigned PUT of fuzz/seeds/requests/presigned_put.
+pub const PATH: &str =
+    "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt";
+pub const QUERY: &str = "x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+pub const HEADERS: &str = "host: localhost:4444\nx-amz-acl: private";
+
+pub fn fixed() -> HttpRequest {
+    request(format!("PUT {}?{}\n{}", PATH, QUERY, HEADERS).as_bytes()).unwrap()
+}
+
+// The query the application would add to presign `method path` for a
+// minute, over the host header alone.
+pub fn presign(method: &str, path: &str) -> Option<String> {
+    let signable = SignableRequest::new(
+        method,
+        format!("http://ds-proxy{}", path),
+        std::iter::once(("host", "localhost:4444")),
+        SignableBody::UnsignedPayload,
+    )
+    .ok()?;
+    let (instructions, _) = s3_config("a_secret_key")
+        .sign(now().into(), signable, Some(Duration::from_secs(60)))
+        .ok()?;
+
+    let mut query = Serializer::new(String::new());
+    for (name, value) in instructions.params() {
+        query.append_pair(name, value);
+    }
+
+    Some(query.finish())
+}
+
+pub fn accepted(request: &HttpRequest) -> bool {
+    is_signature_valid_with_date(request, &s3_config("a_secret_key"), now())
+        && unsigned_amz_headers(request).is_empty()
+}
+
+// Whatever the proxy accepts on the strength of an issued URL is the
+// operation it was issued for: same method, same path, same upstream
+// object, same signed headers, same write-once lock.
+pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpRequest) {
+    assert_eq!(accepted_request.method(), issued.method());
+    assert_eq!(accepted_request.uri().path(), issued.uri().path());
+    assert_eq!(upstream_target(accepted_request), upstream_target(issued));
+    assert_eq!(amz_headers(accepted_request), amz_headers(issued));
+    assert_eq!(
+        normalized_path(accepted_request.uri()),
+        normalized_path(issued.uri())
+    );
+    assert!(PresignedQuery::parse(accepted_request.uri().query()).is_presigned());
+}
+
+fn upstream_target(request: &HttpRequest) -> String {
+    let base = Url::parse("https://storage.example/").unwrap();
+    let upstream = Url::parse(&create_upstream_url(request, &base)).unwrap();
+
+    remove_s3_signature_params(upstream)
+}
+
+fn amz_headers(request: &HttpRequest) -> Vec<(String, Vec<u8>)> {
+    let mut headers: Vec<(String, Vec<u8>)> = request
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
+        .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+        .collect();
+    headers.sort();
+
+    headers
+}
