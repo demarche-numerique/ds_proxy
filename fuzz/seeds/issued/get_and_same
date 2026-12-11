@@ -1,0 +1,5 @@
+GET /upstream/bucket/folder/une%20image.png
+GET /upstream/bucket/folder/une%20image.png
+
+
+range: bytes=0-10
