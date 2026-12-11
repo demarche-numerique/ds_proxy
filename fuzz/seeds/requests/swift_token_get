@@ -1,0 +1,4 @@
+GET /upstream/v1/AUTH_project/container/folder%2Fd%6Fcument.pdf
+host: localhost:4444
+x-auth-token: gAAAAABmtoken
+range: bytes=0-2047
