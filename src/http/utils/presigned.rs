@@ -93,7 +93,11 @@ impl PresignedQuery {
         let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
         let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
 
-        date.checked_add_signed(chrono::TimeDelta::seconds(i64::try_from(expires_in).ok()?))
+        let end = i64::try_from(expires_in)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|delta| date.checked_add_signed(delta));
+        Some(end.unwrap_or(DateTime::<Utc>::MAX_UTC))
     }
 }
 
@@ -272,6 +276,13 @@ mod tests {
         let query = "temp_url_sig=abc&temp_url_expires=9999999999";
         assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
         let query = "temp_url_sig=abc&temp_url_expires=99999999999999999999";
+        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
+    }
+
+    #[test]
+    fn absurd_s3_expiry_is_capped() {
+        let query =
+            "X-Amz-Date=20260918T120000Z&X-Amz-Expires=9000000000000000000&X-Amz-Signature=abc";
         assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
     }
 
