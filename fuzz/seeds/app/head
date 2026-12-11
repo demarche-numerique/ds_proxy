@@ -1,0 +1,9 @@
+103A
+HEAD /upstream/bucket/folder/document.pdf
+host: localhost:4444
+--
+
+--
+stocke
+--
+x-amz-meta-original-content-length: 1234

@@ -17,7 +17,7 @@ pub fn is_signature_valid(request: &HttpRequest, s3_config: &S3Config) -> bool {
     is_signature_valid_with_date(request, s3_config, Utc::now())
 }
 
-fn is_signature_valid_with_date(
+pub fn is_signature_valid_with_date(
     request: &HttpRequest,
     s3_config: &S3Config,
     now: DateTime<Utc>,

@@ -1,0 +1,106 @@
+[package]
+name = "ds_proxy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+actix-http = "*"
+actix-rt = "*"
+actix-service = "*"
+actix-web = "*"
+awc = "*"
+aws-credential-types = "*"
+aws-sigv4 = "*"
+chrono = { version = "*", default-features = false }
+futures = "*"
+libsodium-rs = "*"
+percent-encoding = "*"
+url = "*"
+
+[dependencies.ds_proxy]
+path = ".."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "app"
+path = "fuzz_targets/app.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signature"
+path = "fuzz_targets/signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presigned_scope"
+path = "fuzz_targets/presigned_scope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presigned_rewrite"
+path = "fuzz_targets/presigned_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presigned_any"
+path = "fuzz_targets/presigned_any.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presigned_expiry"
+path = "fuzz_targets/presigned_expiry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_once_key"
+path = "fuzz_targets/write_once_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream_url"
+path = "fuzz_targets/upstream_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ds_header"
+path = "fuzz_targets/ds_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_path"
+path = "fuzz_targets/local_path.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,11 @@
+107A
+GET /upstream/bucket/folder/une%20image.png
+host: localhost:4444
+range: bytes=6-20
+--
+
+--
+J'ai vu passer un objet chiffre, decoupe en plusieurs morceaux de taille fixe.
+--
+x-amz-meta-original-content-length: 78
+content-type: image/png

@@ -80,9 +80,14 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    présignée. La signature se vérifie sur la ligne de requête reçue
    (`req.uri()`), dont le verrou write-once et l'URL amont sont aussi tirés,
    jamais sur une URL reconstruite à partir d'en-têtes (`Host`, `Forwarded`,
-   `X-Forwarded-*`). `verify_s3_signature`, `is_signature_valid`,
-   `request_url`.
+   `X-Forwarded-*`). Le chemin entre dans la signature tel qu'il est écrit,
+   sans résolution des segments `.` et `..`, sans fusion des segments vides
+   et sans passer par `url::Url` : une signature ne vaut pas pour une autre
+   graphie du chemin signé. `verify_s3_signature`, `is_signature_valid`,
+   `url_without_signature`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
+   Fuzz : `signature`, `presigned_scope`, `presigned_rewrite`,
+   `presigned_any`, `presigned_expiry`.
 3. **Le proxy ne re-signe que ce que le client a signé.** Tout en-tête
    `x-amz-*` absent de `SignedHeaders` est refusé en 403, comme le fait S3
    (`x-amz-content-sha256` toléré). Sans cela, la re-signature avec les
@@ -174,3 +179,62 @@ Les tests d'intégration lancent un vrai binaire `ds_proxy`, un backend node
 `curl`. Ils sont sérialisés (`#[serial(servers)]`) et occupent les ports
 4444, 3333, 5555 ainsi que la socket `/tmp/actix-uds.socket`. Chaque test
 attend environ 4 secondes le démarrage des serveurs.
+
+## Fuzzing
+
+Le crate `fuzz/` porte des cibles libFuzzer (`cargo install cargo-fuzz`,
+toolchain nightly). Chaque cible vérifie une propriété, pas seulement
+l'absence de panic :
+
+- `signature` : aucune requête ne valide sans le secret.
+- `presigned_scope`, `presigned_rewrite`, `presigned_any` : ce que le proxy
+  accepte sur la foi d'une URL présignée est l'opération pour laquelle elle
+  a été émise (même méthode, même chemin, même objet amont, mêmes en-têtes
+  signés, même verrou). La première part de requêtes libres, les deux
+  autres gardent la signature entière et réécrivent ce qui l'entoure.
+- `presigned_expiry` : une URL présignée expirée ne revalide jamais.
+- `write_once_key` : durée du verrou bornée, et un même nom d'objet a le
+  même verrou quelle que soit sa graphie.
+- `upstream_url` : l'hôte amont ne dépend pas de la requête, avant et après
+  re-signature.
+- `local_path` : le chemin de chiffrement `/local` reste dans son répertoire,
+  quel que soit le nom demandé (dernier segment seul, jamais `.`, `..`, un
+  chemin absolu ni une remontée).
+- `ds_header`, `roundtrip` : longueurs annoncées et aller-retour
+  chiffrement / déchiffrement.
+- `app` : chaque entrée traverse routes, middlewares et handlers devant un
+  faux stockage (`fuzz/src/upstream.rs`). Le stockage ne reçoit que du
+  chiffré et jamais de requête re-signée sans signature valide ; le client
+  reçoit exactement le clair que le proxy sert — l'objet entier dès que le
+  proxy répond 200, quels que soient les en-têtes du stockage, et la plage
+  demandée quand il découpe lui-même une réponse 200 de l'amont.
+
+```
+cargo +nightly fuzz run presigned_any fuzz/corpus/presigned_any \
+  fuzz/seeds/issued -- -dict=fuzz/requests.dict -max_total_time=600
+ASAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run app fuzz/corpus/app \
+  fuzz/seeds/app -- -dict=fuzz/requests.dict -detect_leaks=0
+```
+
+Les graines sont dans `fuzz/seeds/` : `requests` pour `signature`,
+`presigned_scope`, `presigned_expiry`, `write_once_key` et `upstream_url`,
+`rewrites` pour `presigned_rewrite`, `issued` pour `presigned_any`, `local`
+pour `local_path`, `app` pour `app`. Sans ses graines, `app` ne trouve ni
+`GET` ni `PUT` et n'exerce
+que `simple_proxy` : `cargo +nightly fuzz coverage app fuzz/corpus/app`
+(composant `llvm-tools-preview`) dit ce qu'un corpus atteint réellement.
+`app` tourne sans write-once : le middleware n'est couvert que par
+`write_once_key` et `tests/ensure_write_once.rs`.
+`fuzz/Cargo.lock` est une copie de celui du projet, à recopier quand il
+change : les cibles doivent tourner avec les dépendances livrées.
+
+Un crash se réduit (`cargo +nightly fuzz tmin`), devient un test qui échoue,
+puis un correctif. Corpus et artefacts restent hors du dépôt
+(`fuzz/.gitignore`) : un artefact de crash est une marche à suivre. Après un
+correctif qui change ce qu'une cible accepte, vider son corpus : il garde
+des entrées apprises contre l'ancien code.
+
+Les panics du décodeur sur un objet au chiffré invalide ou à clé inconnue
+sont le comportement attendu aujourd'hui (la réponse est coupée, le proxy
+continue de servir, voir `tests/corrupted_object.rs`) : `app` ne sert donc
+que des objets valides ou en clair.

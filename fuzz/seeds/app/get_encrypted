@@ -1,0 +1,9 @@
+107A
+GET /upstream/bucket/folder/document.pdf
+host: localhost:4444
+range: bytes=-12
+--
+
+--
+J'ai vu passer un objet chiffre, decoupe en plusieurs morceaux de taille fixe.
+--
