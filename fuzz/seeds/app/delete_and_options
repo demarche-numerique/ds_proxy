@@ -1,0 +1,11 @@
+123A
+DELETE /upstream/bucket/folder/document.pdf
+host: localhost:4444
+origin: https://example.org
+access-control-request-method: PUT
+--
+
+--
+
+--
+access-control-allow-origin: *
