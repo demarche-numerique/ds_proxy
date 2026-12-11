@@ -1,0 +1,3 @@
+PUT /upstream/v1/AUTH_project/container/folder%2Fobject/document.pdf?temp_url_sig=da39a3ee5e6b4b0d3255bfef95601890afd80709&temp_url_expires=1763052885
+host: localhost:4444
+content-type: application/pdf

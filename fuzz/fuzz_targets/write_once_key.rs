@@ -1,0 +1,100 @@
+#![no_main]
+
+use actix_web::http::Uri;
+use chrono::NaiveDateTime;
+use ds_proxy::http::middlewares::normalized_path;
+use ds_proxy::http::utils::flavor::detect_flavor;
+use ds_proxy::http::utils::presigned::PresignedQuery;
+use ds_proxy::write_once_service::DEFAULT_LOCK_DURATION;
+use ds_proxy_fuzz::{now, request};
+use libfuzzer_sys::fuzz_target;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use std::time::Duration;
+use url::form_urlencoded;
+
+const ONE_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
+
+// Swift's reading of temp_url_expires, after its tempurl middleware: the
+// first occurrence, pairs split on & and ; as Python's parse_qs did before
+// 3.9.2, the value through int() then the ISO 8601 format.
+fn swift_expiry(query: &str) -> Option<i128> {
+    let value = query
+        .split(['&', ';'])
+        .filter_map(|pair| form_urlencoded::parse(pair.as_bytes()).next())
+        .find(|(key, _)| key == "temp_url_expires")?
+        .1;
+
+    python_int(&value).or_else(|| {
+        NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%SZ")
+            .ok()
+            .map(|date| date.and_utc().timestamp() as i128)
+    })
+}
+
+// int() takes surrounding whitespace, a sign, and single underscores
+// between digits.
+fn python_int(value: &str) -> Option<i128> {
+    let value = value.trim();
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+        || !digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+
+    let magnitude: i128 = digits.replace('_', "").parse().ok()?;
+    Some(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(request) = request(data) else {
+        return;
+    };
+
+    detect_flavor(&request);
+
+    let query = request.uri().query().unwrap_or_default();
+    let lock_duration = PresignedQuery::parse(Some(query)).lock_duration(now());
+    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
+
+    // The lock outlives the TempURL, as Swift would read its expiry.
+    if let Some(expiry) = swift_expiry(query) {
+        let left = expiry.saturating_sub(now().timestamp() as i128);
+        if left > 0 {
+            let left = Duration::from_secs(left.min(ONE_YEAR.as_secs() as i128) as u64);
+            assert!(lock_duration >= left, "{:?} for {}", lock_duration, query);
+        }
+    }
+
+    // Swift decodes the path once and names the object after the result: two
+    // spellings that decode alike must share a lock. Dot segments are left
+    // out, between slashes or backslashes: the lock resolves them and Swift
+    // is not known to.
+    let path = request.uri().path();
+    let decoded: Vec<u8> = percent_decode_str(path).collect();
+    if decoded
+        .split(|byte| *byte == b'/' || *byte == b'\\')
+        .any(|segment| segment == b"." || segment == b"..")
+    {
+        return;
+    }
+
+    let fully_encoded = format!("/{}", percent_encode(&decoded[1..], NON_ALPHANUMERIC));
+    let respelled: Uri = fully_encoded.parse().unwrap();
+    assert_eq!(
+        normalized_path(request.uri()),
+        normalized_path(&respelled),
+        "{} and {}",
+        path,
+        fully_encoded
+    );
+});
