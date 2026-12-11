@@ -78,7 +78,15 @@ pub async fn forward(
         DEFAULT_CHUNK_SIZE,
         content_length(req.headers()),
         hashed_payload,
-    );
+    )
+    .ok_or_else(|| {
+        log::warn!(
+            "content length too large to encrypt for {} {}",
+            req.method(),
+            req.path()
+        );
+        actix_web::error::ErrorPayloadTooLarge("content length too large to encrypt")
+    })?;
 
     let mut res = sign_for_upstream(&config, flavor, forwarded_req)
         .send_body(encrypted_body)

@@ -44,6 +44,20 @@ async fn content_length_and_transfert_encoding() {
     tmp_dir.close().unwrap();
 }
 
+#[test]
+#[serial(servers)]
+fn a_content_length_too_large_to_encrypt_is_refused() {
+    let _proxy_node_and_redis = ProxyAndNode::start();
+
+    let status = curl_put_status_with_headers(
+        COMPUTER_SVG_PATH,
+        "localhost:4444/upstream/file",
+        &[&format!("Content-Length: {}", u64::MAX)],
+    );
+
+    assert_eq!(status, "413");
+}
+
 async fn uploaded_and_downloaded_content_length(content: &[u8]) -> (usize, usize) {
     let mut f = File::create("/tmp/foo").expect("Unable to create file");
     f.write_all(content).expect("Unable to write data");

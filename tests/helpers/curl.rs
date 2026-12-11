@@ -96,6 +96,31 @@ pub fn curl_put_status(file_path: &str, url: &str) -> String {
     std::str::from_utf8(&stdout).unwrap().to_string()
 }
 
+pub fn curl_put_status_with_headers(file_path: &str, url: &str, headers: &[&str]) -> String {
+    let mut command = Command::new("curl");
+    command
+        .arg("-XPUT")
+        .arg(url)
+        .arg("--data-binary")
+        .arg(format!("@{}", file_path));
+
+    for header in headers {
+        command.arg("-H").arg(header);
+    }
+
+    let stdout = command
+        .arg("-o")
+        .arg("/dev/null")
+        .arg("-s")
+        .arg("-w")
+        .arg("%{http_code}")
+        .output()
+        .expect("failed to perform upload")
+        .stdout;
+
+    std::str::from_utf8(&stdout).unwrap().to_string()
+}
+
 pub fn curl_put(file_path: &str, url: &str) -> Output {
     let cmd = Command::new("curl")
         .arg("-XPUT")
