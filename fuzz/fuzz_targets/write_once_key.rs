@@ -8,7 +8,9 @@ use ds_proxy::http::utils::admission::admit;
 use ds_proxy::http::utils::flavor::detect_flavor;
 use ds_proxy::http::utils::presigned::PresignedQuery;
 use ds_proxy::keyring::Keyring;
+use aws_credential_types::Credentials;
 use ds_proxy::redis_config::RedisConfig;
+use ds_proxy::s3_config::S3Config;
 use ds_proxy::write_once_service::DEFAULT_LOCK_DURATION;
 use ds_proxy_fuzz::{now, request};
 use libfuzzer_sys::fuzz_target;
@@ -21,21 +23,35 @@ use url::{Url, form_urlencoded};
 
 const ONE_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
-// No S3 credentials: every request is admitted unchecked.
-static CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
-    s3_upstream_base_url: None,
-    swift_upstream_base_url: Some(Url::parse("https://storage.example/").unwrap()),
-    dual: false,
-    keyring: Keyring::new(HashMap::new()),
-    address: None,
-    socket_path: None,
-    local_encryption_directory: PathBuf::new(),
-    s3_config: None,
-    backend_connection_timeout: Duration::from_secs(1),
-    write_once: true,
-    redis_config: RedisConfig::default(),
-    bypass_ssl_certificate_check: false,
+// With S3 credentials every request is an S3 one, without them a Swift one.
+// Either way it is admitted unchecked.
+fn config(s3_config: Option<S3Config>) -> HttpConfig {
+    HttpConfig {
+        s3_upstream_base_url: Some(Url::parse("https://s3.example/").unwrap()),
+        swift_upstream_base_url: Some(Url::parse("https://swift.example/").unwrap()),
+        dual: false,
+        keyring: Keyring::new(HashMap::new()),
+        address: None,
+        socket_path: None,
+        local_encryption_directory: PathBuf::new(),
+        s3_config,
+        backend_connection_timeout: Duration::from_secs(1),
+        write_once: true,
+        redis_config: RedisConfig::default(),
+        bypass_ssl_certificate_check: false,
+    }
+}
+
+static S3_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| {
+    config(Some(S3Config::new(
+        Credentials::new("an_access_key", "a_secret_key", None, None, "fuzz"),
+        "eu-west-1".to_string(),
+        true,
+        None,
+    )))
 });
+
+static SWIFT_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| config(None));
 
 // Swift's reading of temp_url_expires, after its tempurl middleware: the
 // first occurrence, pairs split on & and ; as Python's parse_qs did before
@@ -85,15 +101,14 @@ fuzz_target!(|data: &[u8]| {
 
     detect_flavor(&request);
 
-    let admitted = admit(&request, &CONFIG, now()).unwrap();
-
     let query = request.uri().query().unwrap_or_default();
-    let lock_duration =
-        PresignedQuery::parse(Some(query)).lock_duration(admitted.s3_expires_at(), now());
-    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
+    let presigned = PresignedQuery::parse(Some(query));
 
-    // The lock outlives the presigned URL, as the signature check reads its
-    // expiry.
+    // Routed to S3, the lock outlives the presigned URL, as the signature
+    // check reads its expiry.
+    let admitted = admit(&request, &S3_CONFIG, now()).unwrap();
+    let lock_duration = presigned.lock_duration(&admitted, now());
+    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
     if let Some(left) = admitted
         .s3_expires_at()
         .and_then(|end| (end - now()).to_std().ok())
@@ -106,7 +121,11 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // The lock outlives the TempURL, as Swift would read its expiry.
+    // Routed to Swift, the lock outlives the TempURL, as Swift would read
+    // its expiry.
+    let admitted = admit(&request, &SWIFT_CONFIG, now()).unwrap();
+    let lock_duration = presigned.lock_duration(&admitted, now());
+    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
     if let Some(expiry) = swift_expiry(query) {
         let left = expiry.saturating_sub(now().timestamp() as i128);
         if left > 0 {

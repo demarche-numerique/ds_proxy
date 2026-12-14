@@ -129,8 +129,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    L'expiration S3 n'est pas relue par le verrou : c'est celle que la
    vérification de signature a lue, portée par l'`Admitted` ; sans
    `Admitted`, le verrou répond 500 et ne pose rien. Quand une query se lit
-   des deux façons, le verrou dure autant que la plus longue. Seule une
-   réponse 2xx de l'amont consomme le verrou.
+   à la fois comme URL présignée S3 et comme TempURL, seule compte la
+   lecture du stockage vers lequel la requête est routée : l'autre ne la
+   voit jamais. Seule une réponse 2xx de l'amont consomme le verrou.
    Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
    d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
    l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,
@@ -222,8 +223,10 @@ l'absence de panic :
 - `write_once_key` : durée du verrou bornée, et le verrou est le nom de
   l'objet tel que le stockage le lit : un même nom a le même verrou quelle
   que soit sa graphie, deux noms distincts en UTF-8 valide n'en partagent
-  jamais un. La durée couvre l'expiration d'une TempURL Swift, et celle
-  d'une URL présignée S3 telle que l'`Admitted` la porte.
+  jamais un. Chaque entrée est admise deux fois, routée vers Swift puis
+  vers S3 : la durée couvre l'expiration de la TempURL dans le premier cas,
+  celle de l'URL présignée S3 telle que l'`Admitted` la porte dans le
+  second.
 - `upstream_url` : l'hôte amont ne dépend pas de la requête, avant et après
   re-signature, et la requête re-signée porte le chemin et la query reçus,
   octet pour octet, moins les seules paires de signature.
