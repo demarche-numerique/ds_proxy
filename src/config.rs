@@ -518,6 +518,7 @@ mod tests {
 
     // Proof that Url::join is vulnerable to scheme-relative SSRF (RFC 3986 §4.2)
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_ssrf_url_join_replaces_host() {
         let base = Url::parse("https://upstream.com/jail/cell/").unwrap();
         let ssrf = base.join("//evil.com:8080/secret").unwrap();

@@ -183,6 +183,10 @@ cargo clippy --all-targets
 cargo test --all-features
 ```
 
+Clippy refuse `Url::join` et `HttpRequest::full_url` partout, et `url::Url`
+dans `src/http/` : la requête se lit par `http::Uri`, `url::Url` ne lit que
+la configuration de l'exploitant (`clippy.toml`, `[lints]` de `Cargo.toml`).
+
 Les tests d'intégration lancent un vrai binaire `ds_proxy`, un backend node
 (`npm install` dans `tests/fixtures/server-static`), `redis-server` et
 `curl`. Ils sont sérialisés (`#[serial(servers)]`) et occupent les ports
