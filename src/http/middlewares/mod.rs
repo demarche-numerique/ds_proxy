@@ -164,7 +164,7 @@ fn signal_end(payload: Payload, ended: Rc<Cell<bool>>) -> Payload {
 // Confirmed live against two independent S3 implementations: `%2F` decodes to a
 // slash (same object), while dot segments, a backslash (raw or `%5C`), empty
 // segments and NFC vs NFD byte sequences each stay a distinct object.
-fn normalized_path(uri: &Uri) -> String {
+pub fn normalized_path(uri: &Uri) -> String {
     percent_decode_str(uri.path())
         .decode_utf8_lossy()
         .into_owned()

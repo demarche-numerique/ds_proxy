@@ -1,0 +1,12 @@
+100A
+PUT /upstream/bucket/folder/document.pdf
+host: localhost:4444
+content-type: application/pdf
+--
+le corps reel est petit
+--
+Ok!
+--
+etag: "d41d8cd98f00b204e9800998ecf8427e"
+--
+18446744073709551615

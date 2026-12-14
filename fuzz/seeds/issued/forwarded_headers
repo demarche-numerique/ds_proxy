@@ -1,0 +1,8 @@
+GET /upstream/bucket/folder/une%20image.png
+GET /upstream/bucket/folder/une%20image.png
+
+
+x-forwarded-host: evil.example
+x-forwarded-proto: https
+forwarded: host=evil.example;proto=https
+x-forwarded-for: 203.0.113.1

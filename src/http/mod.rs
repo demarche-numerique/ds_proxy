@@ -1,6 +1,6 @@
 mod handlers;
 pub mod middlewares;
 mod proxy;
-mod utils;
+pub mod utils;
 
-pub use self::proxy::main;
+pub use self::proxy::{main, routes};

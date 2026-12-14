@@ -1,0 +1,9 @@
+103A
+GET /upstream?list-type=2&encoding-type=url
+host: localhost:4444
+--
+
+--
+<ListBucketResult><Name>bucket</Name></ListBucketResult>
+--
+content-type: application/xml

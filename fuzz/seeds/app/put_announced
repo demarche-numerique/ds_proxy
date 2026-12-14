@@ -1,0 +1,11 @@
+103A
+PUT /upstream/bucket/folder/document.pdf
+host: localhost:4444
+content-type: application/pdf
+content-md5: 1B2M2Y8AsgTpgAmY7PhCfg==
+--
+le corps envoye par le client, qui ne doit arriver au stockage que chiffre
+--
+Ok!
+--
+etag: "d41d8cd98f00b204e9800998ecf8427e"
