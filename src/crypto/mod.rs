@@ -24,25 +24,28 @@ pub fn encrypted_body(
     chunk_size: usize,
     clear_length: Option<usize>,
     input: impl Stream<Item = Result<Bytes, Error>> + 'static,
-) -> impl MessageBody {
+) -> Option<impl MessageBody> {
     let encrypted = encode(key, key_id, chunk_size, input);
 
-    match clear_length {
+    Some(match clear_length {
         Some(length) => EitherBody::left(SizedStream::new(
-            encrypted_content_length(length, chunk_size) as u64,
+            encrypted_content_length(length, chunk_size)? as u64,
             encrypted,
         )),
         None => EitherBody::right(BodyStream::new(encrypted)),
-    }
+    })
 }
 
-pub fn encrypted_content_length(clear_length: usize, chunk_size: usize) -> usize {
+pub fn encrypted_content_length(clear_length: usize, chunk_size: usize) -> Option<usize> {
     if clear_length == 0 {
-        return 0;
+        return Some(0);
     }
 
     // Every chunk, including the last partial one, carries its own ABYTES tag.
-    HEADER_V2_SIZE + HEADERBYTES + clear_length + ABYTES * clear_length.div_ceil(chunk_size)
+    let tags = ABYTES.checked_mul(clear_length.div_ceil(chunk_size))?;
+    (HEADER_V2_SIZE + HEADERBYTES)
+        .checked_add(clear_length)?
+        .checked_add(tags)
 }
 
 // None when the length cannot be the one of an object this format produces:
@@ -78,7 +81,7 @@ mod tests {
     #[test]
     fn decrypted_content_length_inverts_encrypted_content_length() {
         proptest!(|(clear_length in 0usize..100_000, chunk_size in 1usize..10_000)| {
-            let encrypted_length = encrypted_content_length(clear_length, chunk_size);
+            let encrypted_length = encrypted_content_length(clear_length, chunk_size).unwrap();
 
             prop_assert_eq!(
                 Some(clear_length),
@@ -121,6 +124,15 @@ mod tests {
         };
 
         assert_eq!(None, decrypted_content_length(6353, decipher));
+    }
+
+    #[test]
+    fn a_clear_length_whose_encryption_overflows_usize_has_no_encrypted_length() {
+        assert_eq!(None, encrypted_content_length(usize::MAX, 16));
+        assert_eq!(
+            None,
+            encrypted_content_length(usize::MAX - HEADER_V2_SIZE, usize::MAX)
+        );
     }
 
     #[test]
@@ -204,7 +216,7 @@ mod tests {
         let encrypted_length = 0;
 
         assert_eq!(
-            encrypted_length,
+            Some(encrypted_length),
             encrypted_content_length(original_length, chunk_size)
         );
     }
@@ -217,7 +229,7 @@ mod tests {
         let encrypted_length = HEADER_V2_SIZE + HEADERBYTES + nb_chunk * (ABYTES + chunk_size);
 
         assert_eq!(
-            encrypted_length,
+            Some(encrypted_length),
             encrypted_content_length(original_length, chunk_size)
         );
     }
@@ -231,7 +243,7 @@ mod tests {
             HEADER_V2_SIZE + HEADERBYTES + nb_chunk * (ABYTES + chunk_size) + (ABYTES + 1);
 
         assert_eq!(
-            encrypted_length,
+            Some(encrypted_length),
             encrypted_content_length(original_length, chunk_size)
         );
     }
@@ -243,7 +255,7 @@ mod tests {
         let chunk_size = 256;
 
         assert_eq!(
-            encrypted_length,
+            Some(encrypted_length),
             encrypted_content_length(original_length, chunk_size)
         );
     }

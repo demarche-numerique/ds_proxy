@@ -90,7 +90,7 @@ fn encrypting_an_empty_source_produces_nothing() {
     // Not even a header: an empty object stays empty, which is what
     // encrypted_content_length announces to the storage.
     assert_eq!(0, encrypted.len());
-    assert_eq!(encrypted_content_length(0, 16), encrypted.len());
+    assert_eq!(encrypted_content_length(0, 16), Some(encrypted.len()));
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn the_encrypted_length_matches_the_announced_one() {
 
         prop_assert_eq!(
             encrypted_content_length(source_bytes.len(), chunk_size),
-            encrypted.len()
+            Some(encrypted.len())
         );
     });
 }
