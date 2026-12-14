@@ -82,6 +82,7 @@ pub fn curl_put_status(file_path: &str, url: &str) -> String {
     let stdout = Command::new("curl")
         .arg("-XPUT")
         .arg(url)
+        .arg("--path-as-is")
         .arg("--data-binary")
         .arg(format!("@{}", file_path))
         .arg("-o")

@@ -124,8 +124,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    Tests : `tests/ensure_write_once.rs`, `presigned.rs` et
    `middlewares/mod.rs` (unitaires).
 6. **`/local` ne sort jamais de son répertoire.** Le nom demandé est réduit
-   à son dernier segment ; `..`, `/` et vide sont refusés.
-   `local_encryption_path_for`. Test : `config.rs`.
+   à son dernier segment ; `..`, `/` et vide sont refusés par un 400.
+   `local_encryption_path_for`. Tests : `config.rs`,
+   `tests/local_encryption.rs`.
 7. **Les journaux aux niveaux `info`, `warn` et `error` ne contiennent ni
    en-têtes de requête ni jetons.** `X-Auth-Token` et `X-Amz-Security-Token`
    ne doivent jamais y apparaître. On journalise méthode, chemin, statut.
