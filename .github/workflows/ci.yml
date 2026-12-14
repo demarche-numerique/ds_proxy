@@ -64,6 +64,23 @@ jobs:
 
       - run: cargo test --all-features
 
+  fuzz:
+    name: fuzz build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - run: cargo install cargo-fuzz --locked
+
+      - run: cargo fuzz build
+
   docker:
     name: docker build
     runs-on: ubuntu-latest
