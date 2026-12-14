@@ -10,7 +10,9 @@ pub async fn encrypt_to_file(
     config: web::Data<HttpConfig>,
     payload: web::Payload,
 ) -> HttpResponse {
-    let filepath = config.local_encryption_path_for(&req).unwrap();
+    let Some(filepath) = config.local_encryption_path_for(&req) else {
+        return HttpResponse::BadRequest().finish();
+    };
 
     let (id, key) = config
         .keyring

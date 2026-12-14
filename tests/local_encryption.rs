@@ -38,3 +38,15 @@ fn fetch_missing_file() {
         "404"
     );
 }
+
+#[test]
+#[serial(servers)]
+fn a_name_that_is_not_a_file_name_is_refused() {
+    let _proxy_node_and_redis = ProxyAndNode::start();
+
+    assert_eq!(
+        curl_put_status(COMPUTER_SVG_PATH, "localhost:4444/local/encrypt/.."),
+        "400"
+    );
+    assert_eq!(curl_get_status("localhost:4444/local/encrypt/.."), "400");
+}
