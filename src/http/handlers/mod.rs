@@ -15,8 +15,9 @@ pub use simple_proxy::simple_proxy;
 // shared import between handlers
 use super::super::config::HttpConfig;
 use super::super::crypto::*;
+use super::utils::admission::Admitted;
 use super::utils::flavor::Flavor;
-use super::utils::s3_helper::sign_request;
+use super::utils::s3_helper::{sign_request, upstream_host};
 use super::utils::*;
 use actix_web::http::{StatusCode, header};
 use actix_web::{Error, HttpRequest, HttpResponse, HttpResponseBuilder, web};
@@ -44,8 +45,22 @@ pub static FETCH_REQUEST_HEADERS_TO_REMOVE: [header::HeaderName; 2] = [
 
 // An S3 request goes out signed with the proxy's credentials, towards the
 // connect target if one is configured. A Swift request goes out as is.
-pub fn sign_for_upstream(config: &HttpConfig, flavor: Flavor, req: ClientRequest) -> ClientRequest {
-    match (flavor, &config.s3_config) {
+//
+// A CORS preflight carries no credential by design, and the upstream
+// evaluates it against the bucket's CORS policy without one. It goes out
+// unsigned: signing it would lend the proxy's credentials to a request
+// nobody authenticated. It still needs the upstream's Host, which
+// sign_request would otherwise have set.
+pub fn sign_for_upstream(
+    config: &HttpConfig,
+    admitted: &Admitted,
+    req: ClientRequest,
+) -> ClientRequest {
+    match (admitted.flavor(), &config.s3_config) {
+        (Flavor::S3, Some(_)) if admitted.is_preflight() => {
+            let host = upstream_host(req.get_uri());
+            config.apply_s3_connect_url(req.insert_header(("host", host)))
+        }
         (Flavor::S3, Some(s3_config)) => config.apply_s3_connect_url(sign_request(req, s3_config)),
         _ => req,
     }

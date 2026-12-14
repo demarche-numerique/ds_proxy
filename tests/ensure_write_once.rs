@@ -5,7 +5,10 @@ use actix_web::middleware::from_fn;
 use actix_web::rt::time::{sleep, timeout};
 use actix_web::web::resource;
 use actix_web::{App, HttpResponse, HttpServer, web};
-use ds_proxy::http::middlewares::ensure_write_once;
+use ds_proxy::config::HttpConfig;
+use ds_proxy::http::middlewares::{ensure_write_once, verify_s3_signature};
+use ds_proxy::http::routes;
+use ds_proxy::keyring_utils::load_keyring;
 use ds_proxy::redis_config::RedisConfig;
 use ds_proxy::write_once_service::WriteOnceService;
 use std::net::SocketAddr;
@@ -46,23 +49,44 @@ pub async fn mock_stalled_upload(_body: web::Bytes) -> HttpResponse {
 
 const PRESIGNED: &str = "?X-Amz-Expires=60&X-Amz-Signature=abc";
 
+// No S3 credentials: the signature check admits every request unchecked.
+fn swift_config() -> HttpConfig {
+    HttpConfig {
+        s3_upstream_base_url: None,
+        swift_upstream_base_url: Some(Url::parse("http://localhost:3333/jail/cell/").unwrap()),
+        dual: false,
+        keyring: load_keyring(DS_KEYRING, PASSWORD.to_string()),
+        address: None,
+        socket_path: None,
+        local_encryption_directory: std::env::temp_dir(),
+        s3_config: None,
+        backend_connection_timeout: Duration::from_secs(1),
+        write_once: true,
+        redis_config: RedisConfig::default(),
+        bypass_ssl_certificate_check: false,
+    }
+}
+
 // Client disconnects only reach the middleware through a real connection.
 fn start_upload_server(redis_pool: deadpool_redis::Pool) -> SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = HttpServer::new(move || {
         App::new()
+            .app_data(web::Data::new(swift_config()))
             .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())))
             .service(
                 resource("/upload")
                     .guard(Put())
                     .wrap(from_fn(ensure_write_once))
+                    .wrap(from_fn(verify_s3_signature))
                     .to(mock_upload),
             )
             .service(
                 resource("/stalled")
                     .guard(Put())
                     .wrap(from_fn(ensure_write_once))
+                    .wrap(from_fn(verify_s3_signature))
                     .to(mock_stalled_upload),
             )
     })
@@ -131,10 +155,13 @@ mod tests {
             resource("/test-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_success),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {
             Ok(mut conn) => {
@@ -190,10 +217,13 @@ mod tests {
             resource("/s3-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_success),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {
             Ok(mut conn) => {
@@ -250,9 +280,12 @@ mod tests {
             resource("/error-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_bad_gateway),
         );
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool)));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool)));
         let app = test::init_service(actix_app).await;
 
         for _ in 0..2 {
@@ -286,10 +319,13 @@ mod tests {
             resource("/week-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_success),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         let key = WriteOnceService::hash_key("/week-path");
         let mut conn = redis_pool
@@ -337,10 +373,13 @@ mod tests {
             resource("/{tail}*")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_success),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {
             Ok(mut conn) => {
@@ -397,10 +436,13 @@ mod tests {
             resource("/test-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_success),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {
             Ok(mut conn) => {
@@ -436,10 +478,13 @@ mod tests {
             resource("/test-not-success-path")
                 .guard(Get())
                 .wrap(from_fn(ensure_write_once))
+                .wrap(from_fn(verify_s3_signature))
                 .to(mock_found),
         );
 
-        actix_app = actix_app.app_data(web::Data::new(WriteOnceService::new(redis_pool)));
+        actix_app = actix_app
+            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(WriteOnceService::new(redis_pool)));
 
         let app = test::init_service(actix_app).await;
 
@@ -451,6 +496,93 @@ mod tests {
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), 302);
         }
+    }
+
+    // The guard times its lock on what the signature check read. Mounted
+    // without the check, it refuses the request and locks nothing.
+    #[actix_web::test]
+    #[serial(servers)]
+    async fn test_ensure_write_once_refuses_a_request_the_signature_check_did_not_see() {
+        let _redis_process = launch_redis_with_delay();
+        let config = RedisConfig {
+            url: Url::parse("redis://127.0.0.1:5555").unwrap(),
+            ..RedisConfig::default()
+        };
+        let redis_pool = configure_redis_pool(config).await;
+
+        let key = WriteOnceService::hash_key("/unchecked-path");
+        let mut conn = redis_pool.get().await.unwrap();
+        let _: () = conn.del(&key).await.unwrap();
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())))
+                .service(
+                    resource("/unchecked-path")
+                        .guard(Get())
+                        .wrap(from_fn(ensure_write_once))
+                        .to(mock_success),
+                ),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/unchecked-path?temp_url_expires=1234567890")
+            .to_request();
+        let status = match test::try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.error_response().status(),
+        };
+        assert_eq!(status, 500);
+
+        let locked: bool = conn.exists(&key).await.unwrap();
+        assert!(!locked);
+    }
+
+    // The application's own routes, with write-once on: the signature check
+    // runs before the guard, and a presigned write succeeds once.
+    #[actix_web::test]
+    #[serial(servers)]
+    async fn test_routes_let_a_presigned_write_succeed_once() {
+        let _redis_process = launch_redis(PrintServerLogs::No);
+        let _node = launch_node_with_latency(None, PrintServerLogs::No);
+        thread::sleep(Duration::from_secs(4));
+
+        let uploaded = "tests/fixtures/server-static/uploads/jail/cell/written_once";
+        ensure_is_absent(uploaded);
+
+        let config = RedisConfig {
+            url: Url::parse("redis://127.0.0.1:5555").unwrap(),
+            ..RedisConfig::default()
+        };
+        let redis_pool = configure_redis_pool(config).await;
+        let mut conn = redis_pool.get().await.unwrap();
+        let _: () = conn
+            .del(WriteOnceService::hash_key("/upstream/written_once"))
+            .await
+            .unwrap();
+
+        let app =
+            test::init_service(App::new().configure(routes(swift_config(), Some(redis_pool))))
+                .await;
+
+        let put = || {
+            test::TestRequest::put()
+                .uri("/upstream/written_once?temp_url_sig=abc&temp_url_expires=9999999999")
+                .set_payload("content")
+                .to_request()
+        };
+
+        let resp = test::call_service(&app, put()).await;
+        assert!(resp.status().is_success(), "first write: {}", resp.status());
+
+        let status = match test::try_call_service(&app, put()).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.error_response().status(),
+        };
+        assert_eq!(status, 403);
+
+        ensure_is_absent(uploaded);
     }
 
     // The client resets the connection before sending its whole body: nothing

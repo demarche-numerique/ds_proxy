@@ -7,7 +7,6 @@
 //! seen here too.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use std::collections::HashMap;
 use std::time::Duration;
 use url::form_urlencoded;
 
@@ -28,8 +27,6 @@ const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct PresignedQuery {
     presigned: bool,
-    // the last value of each key, as the signature check reads them
-    s3_params: HashMap<String, String>,
     // every value: Swift reads the first one
     swift_expiries: Vec<String>,
 }
@@ -42,15 +39,13 @@ impl PresignedQuery {
     pub fn parse(query: Option<&str>) -> Self {
         let query = query.unwrap_or_default();
         // A semicolon separates pairs too for Swift: Python's parse_qs,
-        // which it reads a TempURL with, split on it before 3.9.2. The
-        // signature check does not split on it.
+        // which it reads a TempURL with, split on it before 3.9.2.
         let swift_pairs: Vec<(String, String)> = pairs(&query.replace(';', "&")).collect();
 
         PresignedQuery {
             presigned: swift_pairs
                 .iter()
                 .any(|(key, _)| PRESIGNED_KEYS.contains(&key.as_str())),
-            s3_params: pairs(query).collect(),
             swift_expiries: swift_pairs
                 .into_iter()
                 .filter(|(key, _)| key == "temp_url_expires")
@@ -72,7 +67,14 @@ impl PresignedQuery {
     /// spellings this parser does not: an expiry that cannot be read here
     /// may still be one Swift accepts, so it gets the longest lock. The
     /// lock is only kept if the upstream then accepts the write.
-    pub fn lock_duration(&self, now: DateTime<Utc>) -> Duration {
+    ///
+    /// The S3 expiry is not read here: it is the one the signature check
+    /// read, handed over by `Admitted`.
+    pub fn lock_duration(
+        &self,
+        s3_expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Duration {
         let swift = self
             .swift_expiries
             .iter()
@@ -82,7 +84,7 @@ impl PresignedQuery {
             })
             .max();
 
-        let s3 = self.s3_expires_at().map(|end| remaining(end, now));
+        let s3 = s3_expires_at.map(|end| remaining(end, now));
 
         // A query may read as both: the lock outlives whichever lasts longer.
         swift
@@ -90,20 +92,6 @@ impl PresignedQuery {
             .unwrap_or_default()
             .max(DEFAULT_LOCK_DURATION)
             .min(MAX_LOCK_DURATION)
-    }
-
-    /// S3 `x-amz-date + x-amz-expires`, if they can be read.
-    fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
-        let date = self.s3_params.get("x-amz-date")?;
-        let expires_in: u64 = self.s3_params.get("x-amz-expires")?.parse().ok()?;
-        let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
-        let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-
-        let end = i64::try_from(expires_in)
-            .ok()
-            .and_then(chrono::TimeDelta::try_seconds)
-            .and_then(|delta| date.checked_add_signed(delta));
-        Some(end.unwrap_or(DateTime::<Utc>::MAX_UTC))
     }
 }
 
@@ -128,6 +116,9 @@ fn parse_swift_expiry(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::default_config;
+    use crate::http::utils::admission::admit;
+    use actix_web::test::TestRequest;
 
     fn presigned(query: &str) -> bool {
         PresignedQuery::parse(Some(query)).is_presigned()
@@ -215,8 +206,18 @@ mod tests {
         DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
     }
 
+    // The lock of a request as the write-once guard times it: the S3 expiry
+    // comes from the request's admission.
     fn lock_duration(query: &str, now: &str) -> Duration {
-        PresignedQuery::parse(Some(query)).lock_duration(at(now))
+        let request = TestRequest::put()
+            .uri(&format!("/upstream/bucket/key?{}", query))
+            .to_http_request();
+        // no S3 credentials: nothing is signature-checked
+        let config = default_config("https://upstream.com/");
+        let admitted = admit(&request, &config, at(now)).unwrap();
+
+        PresignedQuery::parse(request.uri().query())
+            .lock_duration(admitted.s3_expires_at(), at(now))
     }
 
     #[test]

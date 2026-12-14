@@ -13,10 +13,6 @@ use crate::s3_config::S3Config;
 /// Clock skew tolerated around a signature's validity window, on both ends.
 pub const SIGNATURE_GRACE: Duration = Duration::from_mins(15);
 
-pub fn is_signature_valid(request: &HttpRequest, s3_config: &S3Config) -> bool {
-    is_signature_valid_with_date(request, s3_config, Utc::now())
-}
-
 pub fn is_signature_valid_with_date(
     request: &HttpRequest,
     s3_config: &S3Config,
@@ -101,10 +97,7 @@ fn s3_date_is_valid(
     s3_date: DateTime<Utc>,
     expires_in: Option<Duration>,
 ) -> bool {
-    let Some(expires_at) = chrono::TimeDelta::from_std(expires_in.unwrap_or_default())
-        .ok()
-        .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
-    else {
+    let Some(expires_at) = expires_at(s3_date, expires_in.unwrap_or_default()) else {
         return false;
     };
 
@@ -117,6 +110,24 @@ fn s3_date_is_valid(
     }
 
     true
+}
+
+fn expires_at(s3_date: DateTime<Utc>, expires_in: Duration) -> Option<DateTime<Utc>> {
+    chrono::TimeDelta::from_std(expires_in)
+        .ok()
+        .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
+}
+
+/// When the presigned URL a request carries stops being accepted, read as
+/// the signature check reads it. None when the request does not carry both
+/// a date and an expiry. An expiry beyond the calendar never validates: it
+/// reads as the end of time, for a request nothing checked.
+pub fn s3_expires_at(request: &HttpRequest) -> Option<DateTime<Utc>> {
+    let all_params = extract_query_and_header_params(request);
+    let s3_date = extract_s3_date(&all_params)?;
+    let expires_in = extract_expires_in(&all_params)?;
+
+    Some(expires_at(s3_date, expires_in).unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
 
 fn extract_s3_date(all_params: &HashMap<String, String>) -> Option<DateTime<Utc>> {
