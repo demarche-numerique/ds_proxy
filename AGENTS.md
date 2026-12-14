@@ -92,7 +92,14 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    graphie du chemin signé. Les handlers ne routent et ne signent qu'à partir
    de l'`Admitted` que `admit` a construit : un preflight `OPTIONS`, que rien
    ne vérifie, n'est jamais signé, et une requête arrivée sans `Admitted`
-   reçoit un 500. `verify_s3_signature`, `admit`,
+   reçoit un 500. Les paramètres de la signature se lisent là où SigV4 les
+   place, et nulle part ailleurs : dans la query pour une URL présignée
+   (`x-amz-signature` y figure), dans les en-têtes sinon. Seule une URL
+   présignée a une expiration, et elle en a toujours une ; une requête qui
+   porte les autres paramètres d'une URL présignée sans sa signature en
+   query est refusée. La valeur d'un en-tête signé ne se lit que dans les
+   en-têtes.
+   `verify_s3_signature`, `admit`, `Credential`,
    `is_signature_valid_with_date`, `url_without_signature`,
    `sign_for_upstream`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
