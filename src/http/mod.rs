@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_types)]
+
 mod handlers;
 pub mod middlewares;
 mod proxy;

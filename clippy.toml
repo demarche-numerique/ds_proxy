@@ -1,0 +1,8 @@
+disallowed-types = [
+    { path = "url::Url", reason = "it rewrites a path and a query: read the request line through http::Uri" },
+]
+
+disallowed-methods = [
+    { path = "url::Url::join", reason = "a request path can change the host: concatenate to the upstream base" },
+    { path = "actix_web::HttpRequest::full_url", reason = "its scheme and host come from request headers: read req.uri()" },
+]
