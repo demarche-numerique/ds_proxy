@@ -1,5 +1,5 @@
 use super::super::config::HttpConfig;
-use super::utils::flavor::{Flavor, detect_flavor};
+use super::utils::flavor::{Flavor, flavor};
 use super::utils::presigned::PresignedQuery;
 use super::utils::verify_signature::{is_signature_valid, unsigned_amz_headers};
 use crate::write_once_service::WriteOnceService;
@@ -180,13 +180,10 @@ pub async fn verify_s3_signature(
 
     let config = service_request.app_data::<web::Data<HttpConfig>>().unwrap();
 
-    // In dual mode only S3-flavored requests are signature-checked; Swift
-    // requests delegate auth to the upstream. In single mode every request is
-    // treated as S3 when credentials are configured (unchanged behavior).
-    let is_s3_request = !config.dual || detect_flavor(service_request.request()) == Flavor::S3;
-
-    if let Some(s3_config) = &config.s3_config
-        && is_s3_request
+    // Only S3-flavored requests are signature-checked; Swift requests
+    // delegate auth to the upstream.
+    if flavor(config, service_request.request()) == Flavor::S3
+        && let Some(s3_config) = &config.s3_config
         && !s3_config.bypass_signature_check
     {
         if !is_signature_valid(service_request.request(), s3_config) {
