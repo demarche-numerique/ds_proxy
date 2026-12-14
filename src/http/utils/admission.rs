@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use crate::config::HttpConfig;
 use crate::http::utils::flavor::{Flavor, flavor};
 use crate::http::utils::verify_signature::{
-    is_signature_valid_with_date, s3_expires_at, unsigned_amz_headers,
+    is_presigned, is_signature_valid_with_date, s3_expires_at, unsigned_amz_headers,
 };
 
 /// What the proxy settled about a request before relaying it. Only `admit`
@@ -15,6 +15,7 @@ use crate::http::utils::verify_signature::{
 pub struct Admitted {
     flavor: Flavor,
     preflight: bool,
+    s3_presigned: bool,
     s3_expires_at: Option<DateTime<Utc>>,
 }
 
@@ -27,6 +28,11 @@ impl Admitted {
     /// it, so it must not be signed.
     pub fn is_preflight(&self) -> bool {
         self.preflight
+    }
+
+    /// Whether the signature check read the request as a presigned URL.
+    pub fn is_s3_presigned(&self) -> bool {
+        self.s3_presigned
     }
 
     pub fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
@@ -48,6 +54,7 @@ pub fn admit(
     let admitted = Admitted {
         flavor: flavor(config, request),
         preflight: request.method() == Method::OPTIONS,
+        s3_presigned: is_presigned(request),
         s3_expires_at: s3_expires_at(request),
     };
 

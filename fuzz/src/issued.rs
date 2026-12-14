@@ -5,9 +5,10 @@ use actix_web::http::Uri;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use ds_proxy::config::create_upstream_url;
 use ds_proxy::http::middlewares::normalized_path;
-use ds_proxy::http::utils::presigned::PresignedQuery;
 use ds_proxy::http::utils::s3_helper::path_and_query_without_s3_signature;
-use ds_proxy::http::utils::verify_signature::{is_signature_valid_with_date, unsigned_amz_headers};
+use ds_proxy::http::utils::verify_signature::{
+    is_presigned, is_signature_valid_with_date, unsigned_amz_headers,
+};
 use std::time::Duration;
 use url::Url;
 use url::form_urlencoded::Serializer;
@@ -63,7 +64,7 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
         normalized_path(accepted_request.uri()),
         normalized_path(issued.uri())
     );
-    assert!(PresignedQuery::parse(accepted_request.uri().query()).is_presigned());
+    assert!(is_presigned(accepted_request));
 }
 
 // The upstream path and the decoded pairs sent with it: a signature holds

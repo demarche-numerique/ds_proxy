@@ -2,9 +2,9 @@
 //! string. That is what makes a request user-facing, and what the write-once
 //! guard keys on.
 //!
-//! Keys are read percent-decoded and lowercased, the same way the signature
-//! check and the upstream read them: a spelling that they accept must be
-//! seen here too.
+//! An S3 presigned URL is what the signature check read as one. A TempURL is
+//! read here, its keys percent-decoded and lowercased as Swift reads them: a
+//! spelling that Swift accepts must be seen here too.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::time::Duration;
@@ -15,12 +15,7 @@ use crate::http::utils::flavor::Flavor;
 use crate::http::utils::verify_signature::SIGNATURE_GRACE;
 use crate::write_once_service::DEFAULT_LOCK_DURATION;
 
-const PRESIGNED_KEYS: [&str; 4] = [
-    "x-amz-signature",
-    "x-amz-expires",
-    "temp_url_sig",
-    "temp_url_expires",
-];
+const TEMP_URL_KEYS: [&str; 2] = ["temp_url_sig", "temp_url_expires"];
 
 /// Longest lock ever taken, so that a credential with an absurd expiry
 /// cannot make Redis refuse the SET. A year is far beyond the seven days
@@ -28,7 +23,7 @@ const PRESIGNED_KEYS: [&str; 4] = [
 const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct PresignedQuery {
-    presigned: bool,
+    temp_url: bool,
     // every value: Swift reads the first one
     swift_expiries: Vec<String>,
 }
@@ -45,9 +40,9 @@ impl PresignedQuery {
         let swift_pairs: Vec<(String, String)> = pairs(&query.replace(';', "&")).collect();
 
         PresignedQuery {
-            presigned: swift_pairs
+            temp_url: swift_pairs
                 .iter()
-                .any(|(key, _)| PRESIGNED_KEYS.contains(&key.as_str())),
+                .any(|(key, _)| TEMP_URL_KEYS.contains(&key.as_str())),
             swift_expiries: swift_pairs
                 .into_iter()
                 .filter(|(key, _)| key == "temp_url_expires")
@@ -56,10 +51,14 @@ impl PresignedQuery {
         }
     }
 
-    /// True when the query carries an S3 presigned signature/expiry or a
-    /// Swift TempURL signature/expiry.
-    pub fn is_presigned(&self) -> bool {
-        self.presigned
+    /// True when the request carries the credential of the storage it is
+    /// routed to in its query: an S3 presigned URL as the signature check
+    /// reads it, or a Swift TempURL signature or expiry.
+    pub fn is_presigned(&self, admitted: &Admitted) -> bool {
+        match admitted.flavor() {
+            Flavor::S3 => admitted.is_s3_presigned(),
+            Flavor::Swift => self.temp_url,
+        }
     }
 
     /// How long a write-once lock must hold for this credential: until it
@@ -122,43 +121,69 @@ mod tests {
     use actix_web::test::TestRequest;
     use aws_credential_types::Credentials;
 
+    fn presigned_for(config: &HttpConfig, query: &str) -> bool {
+        let request = TestRequest::put()
+            .uri(&format!("/upstream/bucket/key?{}", query))
+            .to_http_request();
+        let admitted = admit(&request, config, Utc::now()).unwrap();
+
+        PresignedQuery::parse(request.uri().query()).is_presigned(&admitted)
+    }
+
+    // routed to Swift
     fn presigned(query: &str) -> bool {
-        PresignedQuery::parse(Some(query)).is_presigned()
+        presigned_for(&default_config("https://upstream.com/"), query)
+    }
+
+    // routed to S3
+    fn s3_presigned(query: &str) -> bool {
+        presigned_for(&s3_config(), query)
     }
 
     #[test]
     fn s3_presigned_urls_are_detected() {
-        assert!(presigned(
+        assert!(s3_presigned(
             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=abc"
         ));
-        assert!(presigned("x-amz-expires=60&x-amz-signature=abc"));
-        assert!(presigned("X-Amz-Signature=abc"));
+        assert!(s3_presigned("x-amz-expires=60&x-amz-signature=abc"));
+        assert!(s3_presigned("X-Amz-Signature=abc"));
     }
 
     #[test]
     fn swift_tempurls_are_detected() {
         assert!(presigned("temp_url_sig=abc&temp_url_expires=1700000000"));
         assert!(presigned("temp_url_sig=abc"));
+        assert!(presigned("temp_url_expires=1700000000"));
     }
 
     #[test]
     fn percent_encoded_key_spellings_are_detected() {
-        assert!(presigned("X-Amz%2DExpires=60&X-Amz-Signature=abc"));
-        assert!(presigned("X-Amz%2DSignature=abc&X-Amz%2DExpires=60"));
-        assert!(presigned("x%2Damz%2Dexpires=60"));
+        assert!(s3_presigned("X-Amz%2DExpires=60&X-Amz-Signature=abc"));
+        assert!(s3_presigned("X-Amz%2DSignature=abc&X-Amz%2DExpires=60"));
         assert!(presigned(
             "temp_url%5Fexpires=1700000000&temp_url%5Fsig=abc"
         ));
         assert!(presigned("%74emp_url_sig=abc"));
     }
 
+    // A storage only honours its own credential: the other one's does not
+    // make a request presigned.
+    #[test]
+    fn a_credential_counts_for_the_storage_the_request_is_routed_to() {
+        assert!(!presigned("X-Amz-Expires=60&X-Amz-Signature=abc"));
+        assert!(!s3_presigned(
+            "temp_url_sig=abc&temp_url_expires=1700000000"
+        ));
+    }
+
     // Python's parse_qs, which Swift reads a TempURL with, also split a
-    // query on semicolons before 3.9.2.
+    // query on semicolons before 3.9.2. The S3 signature check does not.
     #[test]
     fn keys_separated_by_semicolons_are_detected() {
         assert!(presigned(
             "filename=a;temp_url_sig=abc;temp_url_expires=1700000000"
         ));
+        assert!(!s3_presigned("filename=a;x-amz-signature=abc"));
         assert_eq!(
             lock_duration(
                 "filename=a;temp_url_sig=abc;temp_url_expires=1789120000",
@@ -225,7 +250,7 @@ mod tests {
     }
 
     // every request is an S3 one, admitted unchecked
-    fn s3_lock_duration(query: &str, now: &str) -> Duration {
+    fn s3_config() -> HttpConfig {
         let mut config = default_config("https://upstream.com/");
         config.s3_config = Some(S3Config::new(
             Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
@@ -233,7 +258,11 @@ mod tests {
             true,
             None,
         ));
-        lock_duration_for(&config, query, now)
+        config
+    }
+
+    fn s3_lock_duration(query: &str, now: &str) -> Duration {
+        lock_duration_for(&s3_config(), query, now)
     }
 
     #[test]
@@ -354,11 +383,13 @@ mod tests {
 
     #[test]
     fn application_requests_are_not_presigned() {
-        assert!(!presigned(""));
-        assert!(!PresignedQuery::parse(None).is_presigned());
-        assert!(!presigned("list-type=2&encoding-type=url"));
-        assert!(!presigned("partNumber=1&uploadId=abc"));
-        // a value is not a key
-        assert!(!presigned("q=x-amz-signature"));
+        for routed in [presigned, s3_presigned] {
+            assert!(!routed(""));
+            assert!(!routed("list-type=2&encoding-type=url"));
+            assert!(!routed("partNumber=1&uploadId=abc"));
+            // a value is not a key
+            assert!(!routed("q=x-amz-signature"));
+            assert!(!routed("q=temp_url_sig"));
+        }
     }
 }
