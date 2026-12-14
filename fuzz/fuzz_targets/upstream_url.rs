@@ -1,8 +1,8 @@
 #![no_main]
 
 use actix_web::http::Uri;
-use ds_proxy::config::create_upstream_url;
 use ds_proxy::http::utils::s3_helper::sign_request;
+use ds_proxy::upstream_url::UpstreamUrl;
 use ds_proxy_fuzz::{request, s3_config};
 use libfuzzer_sys::fuzz_target;
 use url::{Url, form_urlencoded};
@@ -51,11 +51,25 @@ fuzz_target!(|data: &[u8]| {
     };
     let base = Url::parse("https://storage.example:8443/jail/").unwrap();
 
-    let upstream = create_upstream_url(&request, &base);
-    assert_eq!(Url::parse(&upstream).unwrap().origin(), base.origin());
-    if upstream.parse::<Uri>().is_err() {
+    let upstream = UpstreamUrl::new(&base, request.uri());
+    for url in [upstream.as_received(), upstream.without_s3_signature()] {
+        assert_eq!(Url::parse(&url).unwrap().origin(), base.origin());
+    }
+    assert_eq!(upstream.host(), "storage.example:8443");
+    if upstream.as_received().parse::<Uri>().is_err() {
         return;
     }
+
+    // Dialed elsewhere, the request keeps its path and query.
+    let connect = Url::parse("http://10.0.0.1:9000").unwrap();
+    let dialed = upstream.dialed_at(&connect).as_received();
+    assert_eq!(Url::parse(&dialed).unwrap().origin(), connect.origin());
+    assert_eq!(
+        dialed.strip_prefix("http://10.0.0.1:9000"),
+        upstream
+            .as_received()
+            .strip_prefix("https://storage.example:8443")
+    );
 
     let tail = &request.uri().path()["/upstream".len()..];
     let path = format!("/jail/{}", tail.strip_prefix('/').unwrap_or(tail));
@@ -64,8 +78,9 @@ fuzz_target!(|data: &[u8]| {
         .filter(|pair| !is_signature_pair(pair))
         .collect();
 
-    let forwarded = CLIENT.with(|client| client.request_from(upstream, request.head()));
-    let signed = sign_request(forwarded, &s3_config("a_secret_key"));
+    let forwarded =
+        CLIENT.with(|client| client.request_from(upstream.as_received(), request.head()));
+    let signed = sign_request(forwarded, &upstream, &s3_config("a_secret_key"));
     assert_eq!(
         signed
             .get_uri()

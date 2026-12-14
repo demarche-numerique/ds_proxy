@@ -17,8 +17,9 @@ use super::super::config::HttpConfig;
 use super::super::crypto::*;
 use super::utils::admission::Admitted;
 use super::utils::flavor::Flavor;
-use super::utils::s3_helper::{sign_request, upstream_host};
+use super::utils::s3_helper::sign_request;
 use super::utils::*;
+use crate::upstream_url::UpstreamUrl;
 use actix_web::http::{StatusCode, header};
 use actix_web::{Error, HttpRequest, HttpResponse, HttpResponseBuilder, web};
 use awc::error::SendRequestError;
@@ -54,15 +55,23 @@ pub static FETCH_REQUEST_HEADERS_TO_REMOVE: [header::HeaderName; 2] = [
 pub fn sign_for_upstream(
     config: &HttpConfig,
     admitted: &Admitted,
+    upstream: &UpstreamUrl,
     req: ClientRequest,
 ) -> ClientRequest {
-    match (admitted.flavor(), &config.s3_config) {
-        (Flavor::S3, Some(_)) if admitted.is_preflight() => {
-            let host = upstream_host(req.get_uri());
-            config.apply_s3_connect_url(req.insert_header(("host", host)))
-        }
-        (Flavor::S3, Some(s3_config)) => config.apply_s3_connect_url(sign_request(req, s3_config)),
-        _ => req,
+    let (Flavor::S3, Some(s3_config)) = (admitted.flavor(), &config.s3_config) else {
+        return req;
+    };
+
+    let dialed = match &s3_config.connect_base_url {
+        Some(connect) => upstream.dialed_at(connect),
+        None => upstream.clone(),
+    };
+
+    if admitted.is_preflight() {
+        req.insert_header(("host", upstream.host()))
+            .uri(dialed.as_received())
+    } else {
+        sign_request(req, upstream, s3_config).uri(dialed.without_s3_signature())
     }
 }
 

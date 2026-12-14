@@ -3,12 +3,11 @@
 use actix_web::HttpRequest;
 use actix_web::http::Uri;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
-use ds_proxy::config::create_upstream_url;
 use ds_proxy::http::middlewares::normalized_path;
-use ds_proxy::http::utils::s3_helper::path_and_query_without_s3_signature;
 use ds_proxy::http::utils::verify_signature::{
     is_presigned, is_signature_valid_with_date, unsigned_amz_headers,
 };
+use ds_proxy::upstream_url::UpstreamUrl;
 use std::time::Duration;
 use url::Url;
 use url::form_urlencoded::Serializer;
@@ -71,10 +70,13 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
 // whether or not empty pairs sit around its own.
 fn upstream_target(request: &HttpRequest) -> (String, Vec<(String, String)>) {
     let base = Url::parse("https://storage.example/").unwrap();
-    let upstream: Uri = create_upstream_url(request, &base).parse().unwrap();
+    let upstream: Uri = UpstreamUrl::new(&base, request.uri())
+        .without_s3_signature()
+        .parse()
+        .unwrap();
 
-    let kept = path_and_query_without_s3_signature(&upstream);
-    let (path, query) = kept.split_once('?').unwrap_or((&kept, ""));
+    let kept = upstream.path_and_query().unwrap().as_str();
+    let (path, query) = kept.split_once('?').unwrap_or((kept, ""));
     let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();

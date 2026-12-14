@@ -11,15 +11,17 @@ pub async fn simple_proxy(
     client: web::Data<Client>,
     config: web::Data<HttpConfig>,
 ) -> Result<HttpResponse, Error> {
-    let url = route(&config, &admitted, &req);
+    let upstream = route(&config, &admitted, &req);
 
-    let mut proxied_req = client.request_from(url, req.head()).force_close();
+    let mut proxied_req = client
+        .request_from(upstream.as_received(), req.head())
+        .force_close();
 
     for header in &FETCH_REQUEST_HEADERS_TO_REMOVE {
         proxied_req.headers_mut().remove(header);
     }
 
-    let res = sign_for_upstream(&config, &admitted, proxied_req)
+    let res = sign_for_upstream(&config, &admitted, &upstream, proxied_req)
         .send_stream(payload)
         .await
         .map_err(|e| upstream_error(&req, e))?;
