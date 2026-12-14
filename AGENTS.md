@@ -22,8 +22,12 @@ travailler sur le code sans casser ses garanties.
   `partial_extractor` (plages d'octets sur le flux déchiffré).
 - `src/crypto/` : format de fichier (en-tête ds + secretstream
   xchacha20poly1305 par chunks), encodeur et décodeur en streaming.
-- `src/config.rs` : lecture des flags et variables d'environnement,
-  construction de l'URL amont, chemin des fichiers `/local`.
+- `src/config.rs` : lecture des flags et variables d'environnement, chemin
+  des fichiers `/local`.
+- `src/upstream_url.rs` : `UpstreamUrl`, l'URL amont d'une requête. Elle
+  se construit une fois, de la base de l'exploitant et de la ligne de
+  requête reçue, et rend les seules URL que le proxy relaie, signe ou
+  joint.
 - `src/keyring*.rs` : keyring chiffré par un mot de passe maître, rotation.
 - `src/write_once_service.rs` : verrou `SET NX EX` dans Redis.
 
@@ -113,13 +117,18 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    octet, moins les paires dont la clé figure dans
    `S3_SIGNATURE_RELATED_KEYS` (signature et sommes de contrôle).
    `unsigned_amz_headers`,
-   `sign_request` (préfixe `x-amz-`), `path_and_query_without_s3_signature`.
+   `sign_request` (préfixe `x-amz-`), `query_without_s3_signature`.
    Tests : `tests/unsigned_amz_headers.rs`, `verify_signature.rs`,
    `s3_helper.rs`.
 4. **L'hôte amont ne dépend jamais de la requête.** L'URL amont est une
    concaténation `base + chemin brut`, jamais un `Url::join`, pour qu'aucune
    forme de chemin ne puisse changer de schéma, d'hôte ou de port.
-   Tests : `config.rs` (`test_ssrf_*`), `tests/traversal_attack.rs`.
+   `UpstreamUrl` est la seule dérivation : la re-signature et la cible de
+   connexion lui demandent leur URL, elles ne relisent pas celle que porte
+   la requête sortante. `UpstreamUrl`, `route`, `sign_for_upstream`.
+   Tests : `upstream_url.rs` (`test_ssrf_*`, `test_dialed_at`),
+   `s3_helper.rs`, `tests/traversal_attack.rs`, `tests/connect_url.rs`.
+   Fuzz : `upstream_url`.
 5. **Une URL présignée d'écriture ne réussit qu'une fois par objet.** Le
    verrou Redis est calculé sur le chemin décodé une fois (`%2F` compris),
    les segments `.` et `..` et l'antislash gardés littéraux : c'est ainsi
@@ -240,7 +249,8 @@ l'absence de panic :
   second.
 - `upstream_url` : l'hôte amont ne dépend pas de la requête, avant et après
   re-signature, et la requête re-signée porte le chemin et la query reçus,
-  octet pour octet, moins les seules paires de signature.
+  octet pour octet, moins les seules paires de signature. Jointe à une
+  cible de connexion, elle garde ce chemin et cette query.
 - `local_path` : le chemin de chiffrement `/local` reste dans son répertoire,
   quel que soit le nom demandé (un seul nom de fichier, jamais `.`, `..`, un
   chemin absolu ni une remontée).

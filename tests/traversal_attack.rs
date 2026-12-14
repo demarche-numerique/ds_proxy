@@ -5,7 +5,7 @@ pub use helpers::*;
 // The proxy's role is routing, not path enforcement — the storage
 // handles its own access control.
 
-// SSRF is structurally eliminated: create_upstream_url uses string
+// SSRF is structurally eliminated: UpstreamUrl uses string
 // concatenation instead of Url::join(), so the host is never replaced
 // regardless of the request path.
 

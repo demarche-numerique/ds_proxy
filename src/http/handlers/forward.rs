@@ -41,7 +41,7 @@ pub async fn forward(
     let put_url = route(&config, &admitted, &req);
 
     let mut forwarded_req = client
-        .request_from(put_url.clone(), req.head())
+        .request_from(put_url.as_received(), req.head())
         .force_close()
         .timeout(UPLOAD_TIMEOUT);
 
@@ -89,7 +89,7 @@ pub async fn forward(
         actix_web::error::ErrorPayloadTooLarge("content length too large to encrypt")
     })?;
 
-    let mut res = sign_for_upstream(&config, &admitted, forwarded_req)
+    let mut res = sign_for_upstream(&config, &admitted, &put_url, forwarded_req)?
         .send_body(encrypted_body)
         .await
         .map_err(|e| upstream_error(&req, e))?;

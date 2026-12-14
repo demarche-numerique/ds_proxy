@@ -12,7 +12,7 @@ pub async fn fetch(
     let get_url = route(&config, &admitted, &req);
 
     let mut fetch_req = client
-        .request_from(get_url.clone(), req.head())
+        .request_from(get_url.as_received(), req.head())
         .force_close();
 
     let raw_range = req
@@ -24,7 +24,7 @@ pub async fn fetch(
         fetch_req.headers_mut().remove(header);
     }
 
-    let mut res = sign_for_upstream(&config, &admitted, fetch_req)
+    let mut res = sign_for_upstream(&config, &admitted, &get_url, fetch_req)?
         .send()
         .await
         .map_err(|e| upstream_error(&req, e))?;

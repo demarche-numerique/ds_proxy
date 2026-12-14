@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use url::form_urlencoded;
 
 use crate::s3_config::S3Config;
+use crate::upstream_url::UpstreamUrl;
 
 const S3_SIGNATURE_RELATED_KEYS: [&str; 18] = [
     "awsaccesskeyid",
@@ -27,27 +28,33 @@ const S3_SIGNATURE_RELATED_KEYS: [&str; 18] = [
     "x-amz-signature",
 ];
 
-pub fn sign_request(req: ClientRequest, s3_config: &S3Config) -> ClientRequest {
-    sign_request_with_time(req, s3_config, SystemTime::now())
+/// Signs a request for its upstream with the proxy's credentials. The URL
+/// signed is the upstream's, whatever URL the request carried. None when
+/// that URL cannot be one: a base and a path too long together.
+pub fn sign_request(
+    req: ClientRequest,
+    upstream: &UpstreamUrl,
+    s3_config: &S3Config,
+) -> Option<ClientRequest> {
+    sign_request_with_time(req, upstream, s3_config, SystemTime::now())
 }
 
 fn sign_request_with_time(
     mut req: ClientRequest,
+    upstream: &UpstreamUrl,
     s3_config: &S3Config,
     time: SystemTime,
-) -> ClientRequest {
-    let signable_uri = url_without_s3_signature(req.get_uri());
-    req = req.uri(signable_uri);
+) -> Option<ClientRequest> {
+    let url = upstream.without_s3_signature();
+    req = req.uri(&url);
 
     for key in S3_SIGNATURE_RELATED_KEYS.iter() {
         req.headers_mut().remove(*key);
     }
 
-    let host = upstream_host(req.get_uri());
-
     req = req
         .insert_header(("x-amz-content-sha256", "UNSIGNED-PAYLOAD"))
-        .insert_header(("host", host));
+        .insert_header(("host", upstream.host()));
 
     // Only `x-amz-` headers are signed: `x-amzn-trace-id` shares the prefix
     // but is deliberately left unsigned by the AWS SDKs.
@@ -59,11 +66,11 @@ fn sign_request_with_time(
 
     let signable_request = SignableRequest::new(
         req.get_method().as_str(),
-        req.get_uri().to_string(),
+        url,
         s3_headers,
         SignableBody::UnsignedPayload,
     )
-    .unwrap();
+    .ok()?;
 
     let (signing_instructions, _signature) = s3_config.sign(time, signable_request, None).unwrap();
 
@@ -73,36 +80,23 @@ fn sign_request_with_time(
 
     log::debug!("Signed request {:?}", req);
 
-    req
-}
-
-pub fn upstream_host(uri: &Uri) -> String {
-    let host = uri.host().unwrap_or_default();
-
-    match uri.port() {
-        Some(port) => format!("{}:{}", host, port.as_str()),
-        None => host.to_string(),
-    }
-}
-
-fn url_without_s3_signature(uri: &Uri) -> String {
-    let scheme = uri.scheme_str().unwrap_or("https");
-    let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
-
-    format!(
-        "{scheme}://{authority}{}",
-        path_and_query_without_s3_signature(uri)
-    )
+    Some(req)
 }
 
 /// The path and query as received, less the pairs of the signature itself.
-/// Neither goes through `url::Url`: the kept pairs keep their bytes, and
-/// only the key of each pair is decoded, to be recognised.
 pub fn path_and_query_without_s3_signature(uri: &Uri) -> String {
-    let kept: Vec<&str> = uri
-        .query()
-        .into_iter()
-        .flat_map(|query| query.split('&'))
+    match uri.query().and_then(query_without_s3_signature) {
+        Some(kept) => format!("{}?{}", uri.path(), kept),
+        None => uri.path().to_string(),
+    }
+}
+
+/// A query less the pairs of the signature itself, None when no pair is
+/// left. It does not go through `url::Url`: the kept pairs keep their
+/// bytes, and only the key of each pair is decoded, to be recognised.
+pub fn query_without_s3_signature(query: &str) -> Option<String> {
+    let kept: Vec<&str> = query
+        .split('&')
         .filter(|pair| {
             form_urlencoded::parse(pair.as_bytes())
                 .all(|(k, _)| !S3_SIGNATURE_RELATED_KEYS.contains(&k.to_lowercase().as_str()))
@@ -110,17 +104,21 @@ pub fn path_and_query_without_s3_signature(uri: &Uri) -> String {
         .collect();
 
     if kept.is_empty() {
-        uri.path().to_string()
+        None
     } else {
-        format!("{}?{}", uri.path(), kept.join("&"))
+        Some(kept.join("&"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upstream_url::tests::upstream_url;
+    use actix_web::http::Method;
     use aws_credential_types::Credentials;
     use chrono::{DateTime, NaiveDateTime, Utc};
+
+    const BASE: &str = "https://s3-eu-west-1.amazonaws.com/";
 
     fn config() -> S3Config {
         S3Config::new(
@@ -131,15 +129,31 @@ mod tests {
         )
     }
 
+    // The request a handler builds for `received`, and where it goes.
+    fn relayed(method: Method, base: &str, received: &str) -> (ClientRequest, UpstreamUrl) {
+        let upstream = upstream_url(base, received);
+        let request = awc::Client::new().request(method, upstream.as_received());
+
+        (request, upstream)
+    }
+
+    fn at(date: &str) -> SystemTime {
+        let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").unwrap();
+        DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).into()
+    }
+
     #[test]
     fn test_sign_request_removes_interfering_s3_params() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/plop?q=p&X-Amz-Algorithm=AWS4-HMAC-SHA256&AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247";
-        let request = awc::Client::new()
-            .get(uri)
+        let (request, upstream) = relayed(
+            Method::GET,
+            BASE,
+            "/upstream/plop?q=p&X-Amz-Algorithm=AWS4-HMAC-SHA256&AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247",
+        );
+        let request = request
             .insert_header(("X-Amz-Security-Token", "some_token"))
             .insert_header(("host", "localhost"));
 
-        let signed = sign_request(request, &config());
+        let signed = sign_request(request, &upstream, &config()).unwrap();
 
         assert_eq!(
             signed.get_uri().to_string(),
@@ -154,13 +168,16 @@ mod tests {
 
     #[test]
     fn test_sign_request_with_port() {
-        let uri = "https://s3-eu-west-1.amazonaws.com:1234/plop?q=p&X-Amz-Algorithm=AWS4-HMAC-SHA256&AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247";
-        let request = awc::Client::new()
-            .get(uri)
+        let (request, upstream) = relayed(
+            Method::GET,
+            "https://s3-eu-west-1.amazonaws.com:1234/",
+            "/upstream/plop?q=p&X-Amz-Algorithm=AWS4-HMAC-SHA256&AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247",
+        );
+        let request = request
             .insert_header(("X-Amz-Security-Token", "some_token"))
             .insert_header(("host", "s3-eu-west-1.amazonaws.com:1234"));
 
-        let signed = sign_request(request, &config());
+        let signed = sign_request(request, &upstream, &config()).unwrap();
 
         assert_eq!(
             signed.get_uri().to_string(),
@@ -181,10 +198,9 @@ mod tests {
     // it took.
     #[test]
     fn test_sign_request_keeps_dot_segments_verbatim() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/bucket/a/../b";
-        let request = awc::Client::new().put(uri);
+        let (request, upstream) = relayed(Method::PUT, BASE, "/upstream/bucket/a/../b");
 
-        let signed = sign_request(request, &config());
+        let signed = sign_request(request, &upstream, &config()).unwrap();
 
         assert_eq!(
             signed.get_uri().to_string(),
@@ -194,10 +210,13 @@ mod tests {
 
     #[test]
     fn test_sign_request_keeps_the_other_query_params_verbatim() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/bucket/key?uploads&p=a%20b;c&&X-Amz-Signature=abc&q=%7E";
-        let request = awc::Client::new().post(uri);
+        let (request, upstream) = relayed(
+            Method::POST,
+            BASE,
+            "/upstream/bucket/key?uploads&p=a%20b;c&&X-Amz-Signature=abc&q=%7E",
+        );
 
-        let signed = sign_request(request, &config());
+        let signed = sign_request(request, &upstream, &config()).unwrap();
 
         assert_eq!(
             signed.get_uri().to_string(),
@@ -205,19 +224,44 @@ mod tests {
         );
     }
 
+    // The URL signed is the upstream's: whatever the request carried when it
+    // reached the signer is replaced, not read.
+    #[test]
+    fn test_sign_request_signs_for_the_upstream_whatever_the_request_carries() {
+        let (_, upstream) = relayed(Method::GET, BASE, "/upstream/bucket/key?q=p");
+        let request = awc::Client::new().get("https://elsewhere.example/other?r=s");
+
+        let signed = sign_request(request, &upstream, &config()).unwrap();
+
+        assert_eq!(
+            signed.get_uri().to_string(),
+            "https://s3-eu-west-1.amazonaws.com/bucket/key?q=p"
+        );
+        assert_eq!(
+            signed.headers().get("host"),
+            Some(&"s3-eu-west-1.amazonaws.com".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_url_too_long_to_be_one_is_not_signed() {
+        let received = format!("/upstream/{}", "a".repeat(65_520));
+        let (request, upstream) = relayed(Method::GET, BASE, &received);
+
+        assert!(sign_request(request, &upstream, &config()).is_none());
+    }
+
     #[test]
     fn test_sign_request() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/drive-media-storage/item/12c3368f-884b-4bee-9779-10412cf05586/une%20image.png";
+        let (request, upstream) = relayed(
+            Method::GET,
+            BASE,
+            "/upstream/drive-media-storage/item/12c3368f-884b-4bee-9779-10412cf05586/une%20image.png",
+        );
+        let request = request.insert_header(("header_which", "should_not_be_signed"));
 
-        let request = awc::Client::new()
-            .get(uri)
-            .insert_header(("header_which", "should_not_be_signed"));
-        let date_str = "20251201T145423Z";
-
-        let naive = NaiveDateTime::parse_from_str(date_str, "%Y%m%dT%H%M%SZ").unwrap();
-        let time_now: SystemTime = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).into();
-
-        let signed = sign_request_with_time(request, &config(), time_now);
+        let signed =
+            sign_request_with_time(request, &upstream, &config(), at("20251201T145423Z")).unwrap();
 
         assert_eq!(
             signed.headers().get("x-amz-content-sha256").unwrap(),
@@ -233,18 +277,18 @@ mod tests {
     // the signature, so the SignedHeaders and the signature stay identical.
     #[test]
     fn test_sign_request_leaves_x_amzn_trace_id_unsigned() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/drive-media-storage/item/12c3368f-884b-4bee-9779-10412cf05586/une%20image.png";
-
-        let request = awc::Client::new().get(uri).insert_header((
+        let (request, upstream) = relayed(
+            Method::GET,
+            BASE,
+            "/upstream/drive-media-storage/item/12c3368f-884b-4bee-9779-10412cf05586/une%20image.png",
+        );
+        let request = request.insert_header((
             "x-amzn-trace-id",
             "Root=1-5759e988-bd862e3fe1be46a994272793",
         ));
-        let date_str = "20251201T145423Z";
 
-        let naive = NaiveDateTime::parse_from_str(date_str, "%Y%m%dT%H%M%SZ").unwrap();
-        let time_now: SystemTime = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).into();
-
-        let signed = sign_request_with_time(request, &config(), time_now);
+        let signed =
+            sign_request_with_time(request, &upstream, &config(), at("20251201T145423Z")).unwrap();
 
         assert_eq!(
             signed.headers().get("authorization").unwrap(),
@@ -254,20 +298,19 @@ mod tests {
 
     #[test]
     fn test_sign_presigned_url() {
-        let uri = "https://s3-eu-west-1.amazonaws.com/drive-media-storage/plop?AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247";
-
-        let request = awc::Client::new()
-            .get(uri)
+        let (request, upstream) = relayed(
+            Method::GET,
+            BASE,
+            "/upstream/drive-media-storage/plop?AWSAccessKeyId=an_access_key&Signature=5Vo1RnSRALE3f9K8CJFOIOBAPbQ%3D&x-amz-acl=private&Expires=1764714247",
+        );
+        let request = request
             .insert_header(("host", "s3-eu-west-1.amazonaws.com"))
             .insert_header(("content-type", "application/x-www-form-urlencoded"))
             .insert_header(("user-agent", "curl/8.17.0"))
             .insert_header(("accept", "*/*"));
 
-        let date_str = "20251201T145423Z";
-        let naive = NaiveDateTime::parse_from_str(date_str, "%Y%m%dT%H%M%SZ").unwrap();
-        let time_now: SystemTime = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).into();
-
-        let signed = sign_request_with_time(request, &config(), time_now);
+        let signed =
+            sign_request_with_time(request, &upstream, &config(), at("20251201T145423Z")).unwrap();
 
         assert_eq!(
             signed.headers().get("authorization").unwrap(),
