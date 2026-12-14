@@ -15,7 +15,9 @@ travailler sur le code sans casser ses garanties.
   `encrypt_to_file` / `fetch_file` (endpoints `/local`).
 - `src/http/middlewares/mod.rs` : `verify_s3_signature` (auth des requêtes
   S3), `ensure_write_once` (verrou Redis sur les URL présignées d'écriture).
-- `src/http/utils/` : `verify_signature` (vérification SigV4 entrante),
+- `src/http/utils/` : `admission` (`admit` décide une fois du flavor, vérifie
+  la signature et rend un `Admitted`, que le verrou write-once et les
+  handlers lisent), `verify_signature` (vérification SigV4 entrante),
   `s3_helper` (re-signature sortante), `flavor` (détection S3 / Swift),
   `partial_extractor` (plages d'octets sur le flux déchiffré).
 - `src/crypto/` : format de fichier (en-tête ds + secretstream
@@ -87,8 +89,12 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    `X-Forwarded-*`). Le chemin entre dans la signature tel qu'il est écrit,
    sans résolution des segments `.` et `..`, sans fusion des segments vides
    et sans passer par `url::Url` : une signature ne vaut pas pour une autre
-   graphie du chemin signé. `verify_s3_signature`, `is_signature_valid`,
-   `url_without_signature`.
+   graphie du chemin signé. Les handlers ne routent et ne signent qu'à partir
+   de l'`Admitted` que `admit` a construit : un preflight `OPTIONS`, que rien
+   ne vérifie, n'est jamais signé, et une requête arrivée sans `Admitted`
+   reçoit un 500. `verify_s3_signature`, `admit`,
+   `is_signature_valid_with_date`, `url_without_signature`,
+   `sign_for_upstream`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
    Fuzz : `signature`, `presigned_scope`, `presigned_rewrite`,
    `presigned_any`, `presigned_expiry`.
@@ -120,15 +126,17 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    jamais moins d'une heure. Swift lit `temp_url_expires` avec `int()` de
    Python et en prend la première occurrence : le verrou retient la plus
    lointaine, et une valeur illisible ici vaut la durée maximale.
-   L'expiration S3 se lit comme la vérification de signature la lit, sans
-   couper sur `;` ; quand une query se lit des deux façons, le verrou dure
-   autant que la plus longue. Seule une réponse 2xx de l'amont consomme le
-   verrou.
+   L'expiration S3 n'est pas relue par le verrou : c'est celle que la
+   vérification de signature a lue, portée par l'`Admitted` ; sans
+   `Admitted`, le verrou répond 500 et ne pose rien. Quand une query se lit
+   des deux façons, le verrou dure autant que la plus longue. Seule une
+   réponse 2xx de l'amont consomme le verrou.
    Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
    d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
    l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,
    `PresignedQuery`.
-   Tests : `tests/ensure_write_once.rs`, `presigned.rs` et
+   Tests : `tests/ensure_write_once.rs` (dont un passage par `routes`, les
+   deux middlewares dans leur ordre réel), `presigned.rs`, `admission.rs` et
    `middlewares/mod.rs` (unitaires).
 6. **`/local` ne sort jamais de son répertoire.** Le nom demandé est réduit
    à son dernier segment ; `..`, `/` et vide sont refusés par un 400.
@@ -214,8 +222,8 @@ l'absence de panic :
 - `write_once_key` : durée du verrou bornée, et le verrou est le nom de
   l'objet tel que le stockage le lit : un même nom a le même verrou quelle
   que soit sa graphie, deux noms distincts en UTF-8 valide n'en partagent
-  jamais un. La durée n'est comparée à l'expiration que pour une TempURL
-  Swift.
+  jamais un. La durée couvre l'expiration d'une TempURL Swift, et celle
+  d'une URL présignée S3 telle que l'`Admitted` la porte.
 - `upstream_url` : l'hôte amont ne dépend pas de la requête, avant et après
   re-signature, et la requête re-signée porte le chemin et la query reçus,
   octet pour octet, moins les seules paires de signature.

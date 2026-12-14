@@ -2,17 +2,40 @@
 
 use actix_web::http::Uri;
 use chrono::NaiveDateTime;
+use ds_proxy::config::HttpConfig;
 use ds_proxy::http::middlewares::normalized_path;
+use ds_proxy::http::utils::admission::admit;
 use ds_proxy::http::utils::flavor::detect_flavor;
 use ds_proxy::http::utils::presigned::PresignedQuery;
+use ds_proxy::keyring::Keyring;
+use ds_proxy::redis_config::RedisConfig;
 use ds_proxy::write_once_service::DEFAULT_LOCK_DURATION;
 use ds_proxy_fuzz::{now, request};
 use libfuzzer_sys::fuzz_target;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
 const ONE_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
+
+// No S3 credentials: every request is admitted unchecked.
+static CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
+    s3_upstream_base_url: None,
+    swift_upstream_base_url: Some(Url::parse("https://storage.example/").unwrap()),
+    dual: false,
+    keyring: Keyring::new(HashMap::new()),
+    address: None,
+    socket_path: None,
+    local_encryption_directory: PathBuf::new(),
+    s3_config: None,
+    backend_connection_timeout: Duration::from_secs(1),
+    write_once: true,
+    redis_config: RedisConfig::default(),
+    bypass_ssl_certificate_check: false,
+});
 
 // Swift's reading of temp_url_expires, after its tempurl middleware: the
 // first occurrence, pairs split on & and ; as Python's parse_qs did before
@@ -62,9 +85,26 @@ fuzz_target!(|data: &[u8]| {
 
     detect_flavor(&request);
 
+    let admitted = admit(&request, &CONFIG, now()).unwrap();
+
     let query = request.uri().query().unwrap_or_default();
-    let lock_duration = PresignedQuery::parse(Some(query)).lock_duration(now());
+    let lock_duration =
+        PresignedQuery::parse(Some(query)).lock_duration(admitted.s3_expires_at(), now());
     assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
+
+    // The lock outlives the presigned URL, as the signature check reads its
+    // expiry.
+    if let Some(left) = admitted
+        .s3_expires_at()
+        .and_then(|end| (end - now()).to_std().ok())
+    {
+        assert!(
+            lock_duration >= left.min(ONE_YEAR),
+            "{:?} for {}",
+            lock_duration,
+            query
+        );
+    }
 
     // The lock outlives the TempURL, as Swift would read its expiry.
     if let Some(expiry) = swift_expiry(query) {

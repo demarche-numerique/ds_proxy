@@ -417,7 +417,7 @@ fn read_file_content(path_string: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
@@ -602,7 +602,7 @@ mod tests {
         create_upstream_url(req, config.s3_upstream_base_url.as_ref().unwrap())
     }
 
-    fn default_config(upstream_base_url: &str) -> HttpConfig {
+    pub(crate) fn default_config(upstream_base_url: &str) -> HttpConfig {
         let keyring = Keyring::new(HashMap::new());
 
         HttpConfig {

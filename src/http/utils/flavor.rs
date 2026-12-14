@@ -1,6 +1,7 @@
 use actix_web::HttpRequest;
 
 use crate::config::{HttpConfig, create_upstream_url};
+use crate::http::utils::admission::Admitted;
 
 /// Which storage API a given request speaks.
 ///
@@ -28,8 +29,8 @@ pub fn detect_flavor(req: &HttpRequest) -> Flavor {
     }
 }
 
-/// Which flavor a request is served as: the one decision the signature check
-/// and the handlers both follow. Per-request detection only happens in dual
+/// Which flavor a request is served as, decided once, when it is admitted:
+/// the handlers read it from `Admitted`. Per-request detection only happens in dual
 /// mode; in single mode every request is forced to the configured backend (S3
 /// when credentials are set, otherwise Swift), so unsigned clients keep
 /// working as before.
@@ -43,17 +44,15 @@ pub fn flavor(config: &HttpConfig, req: &HttpRequest) -> Flavor {
     }
 }
 
-/// The flavor a request is served as, and the upstream URL to forward it to.
-pub fn route(config: &HttpConfig, req: &HttpRequest) -> (Flavor, String) {
-    let flavor = flavor(config, req);
-
-    let base = match flavor {
+/// The upstream URL to forward an admitted request to.
+pub fn route(config: &HttpConfig, admitted: &Admitted, req: &HttpRequest) -> String {
+    let base = match admitted.flavor() {
         Flavor::S3 => config.s3_upstream_base_url.as_ref(),
         Flavor::Swift => config.swift_upstream_base_url.as_ref(),
     }
     .expect("upstream for the resolved flavor must be configured");
 
-    (flavor, create_upstream_url(req, base))
+    create_upstream_url(req, base)
 }
 
 fn is_s3_signed(req: &HttpRequest) -> bool {

@@ -5,10 +5,11 @@ use actix_web::http::StatusCode;
 
 pub async fn fetch(
     req: HttpRequest,
+    admitted: web::ReqData<Admitted>,
     client: web::Data<Client>,
     config: web::Data<HttpConfig>,
 ) -> Result<HttpResponse, Error> {
-    let (flavor, get_url) = route(&config, &req);
+    let get_url = route(&config, &admitted, &req);
 
     let mut fetch_req = client
         .request_from(get_url.clone(), req.head())
@@ -23,7 +24,7 @@ pub async fn fetch(
         fetch_req.headers_mut().remove(header);
     }
 
-    let mut res = sign_for_upstream(&config, flavor, fetch_req)
+    let mut res = sign_for_upstream(&config, &admitted, fetch_req)
         .send()
         .await
         .map_err(|e| upstream_error(&req, e))?;
