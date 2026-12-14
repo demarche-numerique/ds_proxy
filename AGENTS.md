@@ -115,8 +115,11 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    et le verrou dure aussi longtemps que le credential reste acceptable,
    jamais moins d'une heure. Swift lit `temp_url_expires` avec `int()` de
    Python et en prend la première occurrence : le verrou retient la plus
-   lointaine, et une valeur illisible ici vaut la durée maximale. Seule une
-   réponse 2xx de l'amont consomme le verrou.
+   lointaine, et une valeur illisible ici vaut la durée maximale.
+   L'expiration S3 se lit comme la vérification de signature la lit, sans
+   couper sur `;` ; quand une query se lit des deux façons, le verrou dure
+   autant que la plus longue. Seule une réponse 2xx de l'amont consomme le
+   verrou.
    Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
    d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
    l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,

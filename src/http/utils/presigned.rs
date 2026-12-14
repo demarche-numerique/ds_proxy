@@ -27,39 +27,42 @@ const PRESIGNED_KEYS: [&str; 4] = [
 const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct PresignedQuery {
+    presigned: bool,
     // the last value of each key, as the signature check reads them
-    params: HashMap<String, String>,
+    s3_params: HashMap<String, String>,
     // every value: Swift reads the first one
     swift_expiries: Vec<String>,
 }
 
+fn pairs(query: &str) -> impl Iterator<Item = (String, String)> {
+    form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.to_lowercase(), v.into_owned()))
+}
+
 impl PresignedQuery {
     pub fn parse(query: Option<&str>) -> Self {
-        // A semicolon separates pairs too: Python's parse_qs, which Swift
-        // reads a TempURL with, split on it before 3.9.2.
-        let query = query.unwrap_or_default().replace(';', "&");
-        let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.to_lowercase(), v.into_owned()))
-            .collect();
-
-        let swift_expiries = pairs
-            .iter()
-            .filter(|(key, _)| key == "temp_url_expires")
-            .map(|(_, value)| value.clone())
-            .collect();
+        let query = query.unwrap_or_default();
+        // A semicolon separates pairs too for Swift: Python's parse_qs,
+        // which it reads a TempURL with, split on it before 3.9.2. The
+        // signature check does not split on it.
+        let swift_pairs: Vec<(String, String)> = pairs(&query.replace(';', "&")).collect();
 
         PresignedQuery {
-            params: pairs.into_iter().collect(),
-            swift_expiries,
+            presigned: swift_pairs
+                .iter()
+                .any(|(key, _)| PRESIGNED_KEYS.contains(&key.as_str())),
+            s3_params: pairs(query).collect(),
+            swift_expiries: swift_pairs
+                .into_iter()
+                .filter(|(key, _)| key == "temp_url_expires")
+                .map(|(_, value)| value)
+                .collect(),
         }
     }
 
     /// True when the query carries an S3 presigned signature/expiry or a
     /// Swift TempURL signature/expiry.
     pub fn is_presigned(&self) -> bool {
-        PRESIGNED_KEYS
-            .iter()
-            .any(|key| self.params.contains_key(*key))
+        self.presigned
     }
 
     /// How long a write-once lock must hold for this credential: until it
@@ -79,17 +82,20 @@ impl PresignedQuery {
             })
             .max();
 
-        let remaining = swift
-            .or_else(|| self.s3_expires_at().map(|end| remaining(end, now)))
-            .unwrap_or_default();
+        let s3 = self.s3_expires_at().map(|end| remaining(end, now));
 
-        remaining.max(DEFAULT_LOCK_DURATION).min(MAX_LOCK_DURATION)
+        // A query may read as both: the lock outlives whichever lasts longer.
+        swift
+            .max(s3)
+            .unwrap_or_default()
+            .max(DEFAULT_LOCK_DURATION)
+            .min(MAX_LOCK_DURATION)
     }
 
     /// S3 `x-amz-date + x-amz-expires`, if they can be read.
     fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
-        let date = self.params.get("x-amz-date")?;
-        let expires_in: u64 = self.params.get("x-amz-expires")?.parse().ok()?;
+        let date = self.s3_params.get("x-amz-date")?;
+        let expires_in: u64 = self.s3_params.get("x-amz-expires")?.parse().ok()?;
         let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
         let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
 
@@ -226,6 +232,28 @@ mod tests {
             lock_duration(query, "20260919T120000Z"),
             Duration::from_secs(518400 + 900)
         );
+    }
+
+    // The signature check does not split on semicolons: what follows one
+    // is part of a value to it, and must not shorten the lock.
+    #[test]
+    fn s3_lock_holds_as_long_as_the_signature_check_accepts() {
+        let now = "20260918T120000Z";
+        let issued = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=604800&X-Amz-Signature=abc";
+
+        for added in [
+            "&x-amz-checksum-mode=a;temp_url_expires=1",
+            "&x-amz-checksum-mode=a;x-amz-expires=1",
+            "&x-amz-checksum-mode=a;x-amz-date=20200101T000000Z",
+            "&temp_url_expires=1",
+        ] {
+            assert_eq!(
+                lock_duration(&format!("{issued}{added}"), now),
+                Duration::from_secs(604800 + 900),
+                "{}",
+                added
+            );
+        }
     }
 
     #[test]
