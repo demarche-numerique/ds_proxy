@@ -127,10 +127,14 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    sans rien normaliser. Toutes les graphies qui décodent à l'identique
    partagent donc un verrou — Swift signe sa TempURL sur ce chemin décodé —,
    tandis que deux objets réellement distincts gardent des verrous distincts.
-   Une requête est reconnue présignée sur les clés de query décodées, `;`
-   compté comme séparateur (le `parse_qs` de Python le faisait avant 3.9.2),
-   et le verrou dure aussi longtemps que le credential reste acceptable,
-   jamais moins d'une heure. Swift lit `temp_url_expires` avec `int()` de
+   Une requête est reconnue présignée sur le credential du stockage vers
+   lequel elle est routée. Vers S3, c'est une URL présignée telle que la
+   vérification de signature la lit (`x-amz-signature` dans la query, clés
+   décodées), portée par l'`Admitted`. Vers Swift, c'est `temp_url_sig` ou
+   `temp_url_expires` dans la query, clés décodées, `;` compté comme
+   séparateur (le `parse_qs` de Python le faisait avant 3.9.2). Le verrou
+   dure aussi longtemps que le credential reste acceptable, jamais moins
+   d'une heure. Swift lit `temp_url_expires` avec `int()` de
    Python et en prend la première occurrence : le verrou retient la plus
    lointaine, et une valeur illisible ici vaut la durée maximale.
    L'expiration S3 n'est pas relue par le verrou : c'est celle que la

@@ -49,7 +49,7 @@ pub async fn mock_stalled_upload(_body: web::Bytes) -> HttpResponse {
     std::future::pending().await
 }
 
-const PRESIGNED: &str = "?X-Amz-Expires=60&X-Amz-Signature=abc";
+const PRESIGNED: &str = "?temp_url_sig=abc&temp_url_expires=9999999999";
 
 // No S3 credentials: the signature check admits every request unchecked.
 fn swift_config() -> HttpConfig {
@@ -239,7 +239,7 @@ mod tests {
         );
 
         actix_app = actix_app
-            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(s3_config()))
             .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {
@@ -395,7 +395,7 @@ mod tests {
         );
 
         actix_app = actix_app
-            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(s3_config()))
             .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         match redis_pool.get().await {

@@ -34,11 +34,10 @@ pub async fn ensure_write_once(
 
     let uri = req.uri();
 
-    // Only guard presigned/user-facing writes: Swift TempURLs and S3
-    // presigned URLs, recognised on decoded query keys. Both flavors are
-    // covered so write-once holds in dual mode too.
+    // Only guard presigned/user-facing writes: a Swift TempURL for a
+    // request routed to Swift, an S3 presigned URL for one routed to S3.
     let presigned = PresignedQuery::parse(uri.query());
-    if !presigned.is_presigned() {
+    if !presigned.is_presigned(&admitted) {
         return next.call(req).await;
     }
 

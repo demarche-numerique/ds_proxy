@@ -138,6 +138,11 @@ pub fn s3_expires_at(request: &HttpRequest) -> Option<DateTime<Utc>> {
     Some(expires_at(s3_date, expires_in).unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
 
+/// Whether the signature check reads a request as a presigned URL.
+pub fn is_presigned(request: &HttpRequest) -> bool {
+    matches!(Credential::read(request), Some(Credential::Presigned(_)))
+}
+
 /// The other parameters a presigned URL carries in its query.
 const PRESIGNED_QUERY_KEYS: [&str; 5] = [
     "x-amz-algorithm",
