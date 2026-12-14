@@ -5,11 +5,13 @@ use actix_web::middleware::from_fn;
 use actix_web::rt::time::{sleep, timeout};
 use actix_web::web::resource;
 use actix_web::{App, HttpResponse, HttpServer, web};
+use aws_credential_types::Credentials;
 use ds_proxy::config::HttpConfig;
 use ds_proxy::http::middlewares::{ensure_write_once, verify_s3_signature};
 use ds_proxy::http::routes;
 use ds_proxy::keyring_utils::load_keyring;
 use ds_proxy::redis_config::RedisConfig;
+use ds_proxy::s3_config::S3Config;
 use ds_proxy::write_once_service::WriteOnceService;
 use std::net::SocketAddr;
 use std::thread;
@@ -64,6 +66,21 @@ fn swift_config() -> HttpConfig {
         write_once: true,
         redis_config: RedisConfig::default(),
         bypass_ssl_certificate_check: false,
+    }
+}
+
+// Every request is an S3 one, admitted unchecked.
+fn s3_config() -> HttpConfig {
+    HttpConfig {
+        s3_upstream_base_url: Some(Url::parse("http://localhost:3333/jail/cell/").unwrap()),
+        swift_upstream_base_url: None,
+        s3_config: Some(S3Config::new(
+            Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
+            "eu-west-1".to_string(),
+            true,
+            None,
+        )),
+        ..swift_config()
     }
 }
 
@@ -324,7 +341,7 @@ mod tests {
         );
 
         actix_app = actix_app
-            .app_data(web::Data::new(swift_config()))
+            .app_data(web::Data::new(s3_config()))
             .app_data(web::Data::new(WriteOnceService::new(redis_pool.clone())));
 
         let key = WriteOnceService::hash_key("/week-path");

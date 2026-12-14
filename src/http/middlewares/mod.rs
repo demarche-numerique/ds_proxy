@@ -44,7 +44,7 @@ pub async fn ensure_write_once(
 
     // The lock must outlive the credential, or the URL becomes replayable
     // again once the lock expires.
-    let lock_duration = presigned.lock_duration(admitted.s3_expires_at(), Utc::now());
+    let lock_duration = presigned.lock_duration(&admitted, Utc::now());
 
     let write_once_service = req
         .app_data::<web::Data<WriteOnceService>>()

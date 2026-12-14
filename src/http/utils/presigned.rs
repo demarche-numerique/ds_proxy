@@ -10,6 +10,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use std::time::Duration;
 use url::form_urlencoded;
 
+use crate::http::utils::admission::Admitted;
+use crate::http::utils::flavor::Flavor;
 use crate::http::utils::verify_signature::SIGNATURE_GRACE;
 use crate::write_once_service::DEFAULT_LOCK_DURATION;
 
@@ -70,26 +72,23 @@ impl PresignedQuery {
     ///
     /// The S3 expiry is not read here: it is the one the signature check
     /// read, handed over by `Admitted`.
-    pub fn lock_duration(
-        &self,
-        s3_expires_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Duration {
-        let swift = self
-            .swift_expiries
-            .iter()
-            .map(|value| match parse_swift_expiry(value) {
-                Some(end) => remaining(end, now),
-                None => MAX_LOCK_DURATION,
-            })
-            .max();
+    ///
+    /// A query may read as both an S3 presigned URL and a TempURL. Only the
+    /// storage the request is routed to sees it: its reading times the lock.
+    pub fn lock_duration(&self, admitted: &Admitted, now: DateTime<Utc>) -> Duration {
+        let left = match admitted.flavor() {
+            Flavor::S3 => admitted.s3_expires_at().map(|end| remaining(end, now)),
+            Flavor::Swift => self
+                .swift_expiries
+                .iter()
+                .map(|value| match parse_swift_expiry(value) {
+                    Some(end) => remaining(end, now),
+                    None => MAX_LOCK_DURATION,
+                })
+                .max(),
+        };
 
-        let s3 = s3_expires_at.map(|end| remaining(end, now));
-
-        // A query may read as both: the lock outlives whichever lasts longer.
-        swift
-            .max(s3)
-            .unwrap_or_default()
+        left.unwrap_or_default()
             .max(DEFAULT_LOCK_DURATION)
             .min(MAX_LOCK_DURATION)
     }
@@ -116,9 +115,12 @@ fn parse_swift_expiry(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HttpConfig;
     use crate::config::tests::default_config;
     use crate::http::utils::admission::admit;
+    use crate::s3_config::S3Config;
     use actix_web::test::TestRequest;
+    use aws_credential_types::Credentials;
 
     fn presigned(query: &str) -> bool {
         PresignedQuery::parse(Some(query)).is_presigned()
@@ -206,18 +208,50 @@ mod tests {
         DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
     }
 
-    // The lock of a request as the write-once guard times it: the S3 expiry
-    // comes from the request's admission.
-    fn lock_duration(query: &str, now: &str) -> Duration {
+    // The lock of a request as the write-once guard times it, once the
+    // request is admitted for a storage.
+    fn lock_duration_for(config: &HttpConfig, query: &str, now: &str) -> Duration {
         let request = TestRequest::put()
             .uri(&format!("/upstream/bucket/key?{}", query))
             .to_http_request();
-        // no S3 credentials: nothing is signature-checked
-        let config = default_config("https://upstream.com/");
-        let admitted = admit(&request, &config, at(now)).unwrap();
+        let admitted = admit(&request, config, at(now)).unwrap();
 
-        PresignedQuery::parse(request.uri().query())
-            .lock_duration(admitted.s3_expires_at(), at(now))
+        PresignedQuery::parse(request.uri().query()).lock_duration(&admitted, at(now))
+    }
+
+    // no S3 credentials: every request is a Swift one
+    fn lock_duration(query: &str, now: &str) -> Duration {
+        lock_duration_for(&default_config("https://upstream.com/"), query, now)
+    }
+
+    // every request is an S3 one, admitted unchecked
+    fn s3_lock_duration(query: &str, now: &str) -> Duration {
+        let mut config = default_config("https://upstream.com/");
+        config.s3_config = Some(S3Config::new(
+            Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
+            "eu-west-1".to_string(),
+            true,
+            None,
+        ));
+        lock_duration_for(&config, query, now)
+    }
+
+    #[test]
+    fn a_query_that_reads_both_ways_is_timed_by_the_storage_that_sees_it() {
+        // 1789120000 is 2026-09-11T09:46:40Z, two hours after `now`; the S3
+        // reading holds for seven days
+        let now = "20260911T074640Z";
+        let query = "X-Amz-Date=20260911T074640Z&X-Amz-Expires=604800&X-Amz-Signature=abc\
+                     &temp_url_sig=abc&temp_url_expires=1789120000";
+
+        assert_eq!(
+            s3_lock_duration(query, now),
+            Duration::from_secs(604800 + 900)
+        );
+        assert_eq!(
+            lock_duration(query, now),
+            Duration::from_secs(2 * 3600 + 900)
+        );
     }
 
     #[test]
@@ -225,12 +259,12 @@ mod tests {
         // valid for 7 days from 12:00, asked at 12:00 → 7 days + 15 min
         let query = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=604800&X-Amz-Signature=abc";
         assert_eq!(
-            lock_duration(query, "20260918T120000Z"),
+            s3_lock_duration(query, "20260918T120000Z"),
             Duration::from_secs(604800 + 900)
         );
         // asked one day in: six days + 15 min left
         assert_eq!(
-            lock_duration(query, "20260919T120000Z"),
+            s3_lock_duration(query, "20260919T120000Z"),
             Duration::from_secs(518400 + 900)
         );
     }
@@ -249,7 +283,7 @@ mod tests {
             "&temp_url_expires=1",
         ] {
             assert_eq!(
-                lock_duration(&format!("{issued}{added}"), now),
+                s3_lock_duration(&format!("{issued}{added}"), now),
                 Duration::from_secs(604800 + 900),
                 "{}",
                 added
@@ -278,21 +312,21 @@ mod tests {
         // 60 seconds left: the default hour is longer
         let query = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=60&X-Amz-Signature=abc";
         assert_eq!(
-            lock_duration(query, "20260918T120000Z"),
+            s3_lock_duration(query, "20260918T120000Z"),
             DEFAULT_LOCK_DURATION
         );
         // already expired
         assert_eq!(
-            lock_duration(query, "20260918T130000Z"),
+            s3_lock_duration(query, "20260918T130000Z"),
             DEFAULT_LOCK_DURATION
         );
         // no expiry at all, or garbage
         assert_eq!(
-            lock_duration("X-Amz-Signature=abc", "20260918T120000Z"),
+            s3_lock_duration("X-Amz-Signature=abc", "20260918T120000Z"),
             DEFAULT_LOCK_DURATION
         );
         assert_eq!(
-            lock_duration(
+            s3_lock_duration(
                 "X-Amz-Date=yesterday&X-Amz-Expires=soon&X-Amz-Signature=abc",
                 "20260918T120000Z"
             ),
@@ -312,7 +346,10 @@ mod tests {
     fn absurd_s3_expiry_is_capped() {
         let query =
             "X-Amz-Date=20260918T120000Z&X-Amz-Expires=9000000000000000000&X-Amz-Signature=abc";
-        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
+        assert_eq!(
+            s3_lock_duration(query, "20260918T120000Z"),
+            MAX_LOCK_DURATION
+        );
     }
 
     #[test]
