@@ -102,6 +102,56 @@ enum ParseHeaderResponse {
     MissingBytes,
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use header::{HEADER_SIZE, HEADER_V2_SIZE, Header, PREFIX, PREFIX_SIZE};
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn stored_bytes_are_read_as_ds_only_behind_the_prefix() {
+        let stored: [u8; HEADER_V2_SIZE + 2] = kani::any();
+        let length: usize = kani::any();
+        kani::assume(length <= stored.len());
+        let mut buffer = BytesMut::from(&stored[..length]);
+
+        match parse_header(&mut buffer) {
+            ParseHeaderResponse::MissingBytes => {
+                assert!(length < HEADER_V2_SIZE);
+                assert_eq!(buffer.len(), length);
+            }
+            ParseHeaderResponse::DecipherType(DecipherType::Plaintext) => {
+                assert!(stored[..PREFIX_SIZE] != *PREFIX);
+                assert_eq!(buffer.len(), length);
+            }
+            ParseHeaderResponse::DecipherType(DecipherType::Encrypted { header_size, .. }) => {
+                assert!(stored[..PREFIX_SIZE] == *PREFIX);
+                assert!(header_size == HEADER_SIZE || header_size == HEADER_V2_SIZE);
+                assert_eq!(buffer.len(), length - header_size);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn a_written_header_is_read_back() {
+        let chunk_size: usize = kani::any();
+        let key_id: u64 = kani::any();
+        let written: Vec<u8> = Header::new(chunk_size, key_id).into();
+        let mut buffer = BytesMut::from(&written[..]);
+
+        assert_eq!(
+            parse_header(&mut buffer),
+            ParseHeaderResponse::DecipherType(DecipherType::Encrypted {
+                chunk_size,
+                key_id,
+                header_size: HEADER_V2_SIZE,
+            })
+        );
+        assert!(buffer.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use header::Header;
