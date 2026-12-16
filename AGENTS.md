@@ -80,6 +80,8 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    longueur annoncée à l'amont est celle que l'encodeur produit :
    `encrypted_body` construit les deux ensemble.
    Tests : `tests/upload_and_download.rs`, `tests/encryption_tests.rs`.
+   Preuves : `crypto::proofs`, `crypto::header_decoder::proofs` (longueurs
+   et en-tête seulement).
 2. **Une requête S3 sur `/upstream` n'est relayée que si sa signature SigV4
    est valide pour les credentials du proxy.** Une signature valide ne peut
    venir que de l'application, directement ou via une URL qu'elle a
@@ -155,6 +157,7 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    Tests : `tests/ensure_write_once.rs` (dont un passage par `routes`, les
    deux middlewares dans leur ordre réel), `presigned.rs`, `admission.rs` et
    `middlewares/mod.rs` (unitaires).
+   Preuves : `presigned::proofs` (durée du verrou vers S3 seulement).
 6. **`/local` ne sort jamais de son répertoire.** Le nom demandé est réduit
    à son dernier segment ; `..`, `/` et vide sont refusés par un 400.
    `local_encryption_path_for`. Tests : `config.rs`,
@@ -290,3 +293,53 @@ Les panics du décodeur sur un objet au chiffré invalide ou à clé inconnue
 sont le comportement attendu aujourd'hui (la réponse est coupée, le proxy
 continue de servir, voir `tests/corrupted_object.rs`) : `app` ne sert donc
 que des objets valides ou en clair.
+
+## Preuves
+
+Quelques fonctions pures portent des harnais Kani (`cargo install --locked
+kani-verifier`, `cargo kani setup`), dans un module `#[cfg(kani)] mod proofs`
+à côté du code. Là où un test ou une cible de fuzz essaie des entrées, un
+harnais les couvre toutes, dans le domaine qu'il déclare :
+
+- `crypto::proofs` : toute longueur que le proxy annonce à l'amont se relit
+  comme la longueur en clair (taille de chunk du proxy, clair jusqu'à
+  256 Mio), et une longueur stockée ne se déchiffre jamais en plus qu'elle
+  (tout `usize`, toute taille de chunk).
+- `crypto::header_decoder::proofs` : des octets stockés ne sont lus comme un
+  objet ds que derrière le préfixe, l'en-tête consommé est celui annoncé, et
+  un en-tête écrit se relit à l'identique. C'est ce harnais qui relie la
+  taille de chunk et l'en-tête supposés par le précédent à ce qui est écrit.
+- `presigned::proofs` : le verrou d'une requête routée vers S3 dure entre la
+  durée par défaut et la durée maximale (toute date), et, tant qu'il n'est
+  pas plafonné à la durée maximale, au moins aussi longtemps que la
+  vérification de signature accepte son URL présignée (horloge et date à
+  la seconde entière, de 1970 à 2242, `x-amz-expires` sur 32 bits). La
+  preuve porte sur la durée que rend `lock_duration`, pas sur son écriture
+  dans Redis. Le harnais part de l'expiration que porte l'`Admitted` : que
+  `admit` y mette bien celle que la signature a lue reste couvert par
+  `admission.rs` et la cible `write_once_key`.
+
+```
+cargo kani --output-format terse
+```
+
+Une preuve vaut pour le domaine écrit dans son harnais et pour la version
+de Kani qui l'a rendue (0.68). La plus longue,
+`an_s3_lock_outlives_the_acceptance_of_its_presigned_url`, prend une
+vingtaine de minutes et quelques Gio : sur une petite machine, lancer les
+harnais un par un (`--harness`). Elles ne tournent pas en CI.
+
+Hors de portée de Kani 0.68, donc toujours couverts par les tests et le
+fuzzing seulement :
+
+- tout ce qui lit une `HttpRequest` (`admit`, `Credential`, `flavor`,
+  `local_encryption_path_for`) : le compilateur de Kani s'arrête sur actix ;
+- `UpstreamUrl`, à cause de `url::Url`, et tout ce qui décode une chaîne
+  (`normalized_path`, `query_without_s3_signature`, `PresignedQuery::parse`,
+  l'expiration d'une TempURL) : le solveur ne rend rien en vingt minutes ou
+  dépasse 6 Gio, même sur quelques octets ;
+- le chiffrement lui-même (libsodium, appel externe) et les flux
+  asynchrones.
+
+Un harnais qui échoue rend un contre-exemple : il devient un test, puis un
+correctif, comme un crash de fuzz.

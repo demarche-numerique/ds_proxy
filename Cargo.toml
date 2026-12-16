@@ -44,6 +44,9 @@ serde_json = "*"
 uuid = { version = "*", features = ["v4"] }
 tempfile = "*"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 # The lists are in clippy.toml. url::Url reads the operator's configuration
 # and nothing else: src/http, where the request arrives, denies it.
 [lints.clippy]

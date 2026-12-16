@@ -40,6 +40,18 @@ impl Admitted {
     }
 }
 
+#[cfg(kani)]
+impl Admitted {
+    pub(super) fn any_s3_expiring_at(s3_expires_at: Option<DateTime<Utc>>) -> Self {
+        Admitted {
+            flavor: Flavor::S3,
+            preflight: kani::any(),
+            s3_presigned: kani::any(),
+            s3_expires_at,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     InvalidSignature,

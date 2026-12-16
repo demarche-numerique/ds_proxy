@@ -73,6 +73,54 @@ pub fn decrypted_content_length(encrypted_length: usize, decipher: DecipherType)
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::config::DEFAULT_CHUNK_SIZE;
+
+    const MAX_CLEAR_LENGTH: usize = 1 << 28;
+
+    // On the chunk size the proxy writes with: a symbolic one puts two
+    // 64-bit divisions by an unknown out of the solver's reach.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn the_length_announced_upstream_reads_back_as_the_clear_length() {
+        let clear_length: usize = kani::any();
+        kani::assume(clear_length <= MAX_CLEAR_LENGTH);
+
+        if let Some(encrypted_length) = encrypted_content_length(clear_length, DEFAULT_CHUNK_SIZE) {
+            let decipher = DecipherType::Encrypted {
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                key_id: kani::any(),
+                header_size: HEADER_V2_SIZE,
+            };
+
+            assert_eq!(
+                decrypted_content_length(encrypted_length, decipher),
+                Some(clear_length)
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn a_stored_length_never_decrypts_to_more_than_itself() {
+        let encrypted_length: usize = kani::any();
+        let decipher = DecipherType::Encrypted {
+            chunk_size: kani::any(),
+            key_id: kani::any(),
+            header_size: if kani::any() {
+                HEADER_SIZE
+            } else {
+                HEADER_V2_SIZE
+            },
+        };
+
+        if let Some(clear_length) = decrypted_content_length(encrypted_length, decipher) {
+            assert!(clear_length <= encrypted_length);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
