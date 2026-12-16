@@ -111,6 +111,59 @@ fn parse_swift_expiry(value: &str) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::http::utils::verify_signature::{expires_at, s3_date_is_valid};
+
+    fn any_time() -> DateTime<Utc> {
+        let time = DateTime::from_timestamp(kani::any(), 0);
+        kani::assume(time.is_some());
+        time.unwrap()
+    }
+
+    // from 1970 to 2242
+    fn any_clock() -> DateTime<Utc> {
+        let seconds: i64 = kani::any();
+        kani::assume((0..1 << 33).contains(&seconds));
+        DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    fn s3_lock(expiry: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Duration {
+        let query = PresignedQuery {
+            temp_url: false,
+            swift_expiries: vec![],
+        };
+
+        query.lock_duration(&Admitted::any_s3_expiring_at(expiry), now)
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn an_s3_lock_lasts_between_the_default_and_the_maximum() {
+        let expiry = if kani::any() { Some(any_time()) } else { None };
+
+        let lock = s3_lock(expiry, any_time());
+
+        assert!(DEFAULT_LOCK_DURATION <= lock && lock <= MAX_LOCK_DURATION);
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn an_s3_lock_outlives_the_acceptance_of_its_presigned_url() {
+        let s3_date = any_clock();
+        let expires_in = Duration::from_secs(kani::any::<u32>().into());
+        let now = any_clock();
+        let later = any_clock();
+        kani::assume(now <= later);
+        kani::assume(s3_date_is_valid(later, s3_date, Some(expires_in)));
+
+        let lock = s3_lock(expires_at(s3_date, expires_in), now);
+
+        assert!(lock == MAX_LOCK_DURATION || later <= now + lock);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

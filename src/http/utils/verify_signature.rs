@@ -100,7 +100,7 @@ fn url_without_signature(uri: &Uri) -> String {
     )
 }
 
-fn s3_date_is_valid(
+pub(super) fn s3_date_is_valid(
     now: DateTime<Utc>,
     s3_date: DateTime<Utc>,
     expires_in: Option<Duration>,
@@ -120,7 +120,7 @@ fn s3_date_is_valid(
     true
 }
 
-fn expires_at(s3_date: DateTime<Utc>, expires_in: Duration) -> Option<DateTime<Utc>> {
+pub(super) fn expires_at(s3_date: DateTime<Utc>, expires_in: Duration) -> Option<DateTime<Utc>> {
     chrono::TimeDelta::from_std(expires_in)
         .ok()
         .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
