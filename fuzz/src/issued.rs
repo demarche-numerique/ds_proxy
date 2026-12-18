@@ -5,7 +5,7 @@ use actix_web::http::Uri;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use ds_proxy::http::middlewares::normalized_path;
 use ds_proxy::http::utils::verify_signature::{
-    is_presigned, is_signature_valid_with_date, unsigned_amz_headers,
+    Verified, is_signature_valid_with_date, unsigned_amz_headers, verify,
 };
 use ds_proxy::upstream_url::UpstreamUrl;
 use std::time::Duration;
@@ -63,7 +63,10 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
         normalized_path(accepted_request.uri()),
         normalized_path(issued.uri())
     );
-    assert!(is_presigned(accepted_request));
+    assert!(matches!(
+        verify(accepted_request, &s3_config("a_secret_key"), now()),
+        Some(Verified::Presigned { .. })
+    ));
 }
 
 // The upstream path and the decoded pairs sent with it: a signature holds

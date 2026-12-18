@@ -4,9 +4,7 @@ use chrono::{DateTime, Utc};
 
 use crate::config::HttpConfig;
 use crate::http::utils::flavor::{Flavor, flavor};
-use crate::http::utils::verify_signature::{
-    is_presigned, is_signature_valid_with_date, s3_expires_at, unsigned_amz_headers,
-};
+use crate::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
 
 /// What the proxy settled about a request before relaying it. Only `admit`
 /// builds one, and what follows reads it instead of the request: the handlers
@@ -15,8 +13,7 @@ use crate::http::utils::verify_signature::{
 pub struct Admitted {
     flavor: Flavor,
     preflight: bool,
-    s3_presigned: bool,
-    s3_expires_at: Option<DateTime<Utc>>,
+    s3_presigned_until: Option<DateTime<Utc>>,
 }
 
 impl Admitted {
@@ -30,13 +27,19 @@ impl Admitted {
         self.preflight
     }
 
-    /// Whether the signature check read the request as a presigned URL.
-    pub fn is_s3_presigned(&self) -> bool {
-        self.s3_presigned
+    /// When the S3 presigned URL of the request stops being accepted. Only
+    /// a presigned URL whose signature validated has one.
+    pub fn s3_presigned_until(&self) -> Option<DateTime<Utc>> {
+        self.s3_presigned_until
     }
 
-    pub fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
-        self.s3_expires_at
+    #[cfg(test)]
+    pub(crate) fn s3_presigned(until: DateTime<Utc>) -> Self {
+        Admitted {
+            flavor: Flavor::S3,
+            preflight: false,
+            s3_presigned_until: Some(until),
+        }
     }
 }
 
@@ -51,11 +54,10 @@ pub fn admit(
     config: &HttpConfig,
     now: DateTime<Utc>,
 ) -> Result<Admitted, Refusal> {
-    let admitted = Admitted {
+    let mut admitted = Admitted {
         flavor: flavor(config, request),
         preflight: request.method() == Method::OPTIONS,
-        s3_presigned: is_presigned(request),
-        s3_expires_at: s3_expires_at(request),
+        s3_presigned_until: None,
     };
 
     // Only S3-flavored requests are signature-checked; Swift requests
@@ -65,8 +67,10 @@ pub fn admit(
         && let Some(s3_config) = &config.s3_config
         && !s3_config.bypass_signature_check
     {
-        if !is_signature_valid_with_date(request, s3_config, now) {
-            return Err(Refusal::InvalidSignature);
+        match verify(request, s3_config, now) {
+            None => return Err(Refusal::InvalidSignature),
+            Some(Verified::Presigned { until }) => admitted.s3_presigned_until = Some(until),
+            Some(Verified::Header) => (),
         }
 
         // The signature only vouches for the headers the client signed.
@@ -126,7 +130,25 @@ mod tests {
 
         assert_eq!(admitted.flavor(), Flavor::S3);
         assert!(!admitted.is_preflight());
-        assert_eq!(admitted.s3_expires_at(), Some(at("20251113T155545Z")));
+        assert_eq!(admitted.s3_presigned_until(), Some(at("20251113T155545Z")));
+    }
+
+    // Only a signature that validated makes a presigned URL: a request
+    // nothing checked has none, whatever its query carries.
+    #[test]
+    fn an_unchecked_request_is_never_presigned() {
+        let mut config = checking_config();
+        config.s3_config.as_mut().unwrap().bypass_signature_check = true;
+
+        let admitted = admit(
+            &presigned_put().to_http_request(),
+            &config,
+            at("20251113T155445Z"),
+        )
+        .unwrap();
+
+        assert_eq!(admitted.flavor(), Flavor::S3);
+        assert_eq!(admitted.s3_presigned_until(), None);
     }
 
     #[test]

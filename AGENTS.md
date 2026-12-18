@@ -104,7 +104,7 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    query est refusée. La valeur d'un en-tête signé ne se lit que dans les
    en-têtes.
    `verify_s3_signature`, `admit`, `Credential`,
-   `is_signature_valid_with_date`, `url_without_signature`,
+   `verify`, `url_without_signature`,
    `sign_for_upstream`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.
    Fuzz : `signature`, `presigned_scope`, `presigned_rewrite`,
@@ -145,17 +145,17 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    à l'identique partagent donc un verrou — Swift signe sa TempURL sur ce chemin décodé —,
    tandis que deux objets réellement distincts gardent des verrous distincts.
    Une requête est reconnue présignée sur le credential du stockage vers
-   lequel elle est routée. Vers S3, c'est une URL présignée telle que la
-   vérification de signature la lit (`x-amz-signature` dans la query, clés
-   décodées), portée par l'`Admitted`. Vers Swift, c'est `temp_url_sig` ou
+   lequel elle est routée. Vers S3, c'est une URL présignée dont la
+   signature a validé : l'`Admitted` en porte l'expiration, et n'en porte
+   pour aucune autre requête. Vers Swift, c'est `temp_url_sig` ou
    `temp_url_expires` dans la query, clés décodées, `;` compté comme
    séparateur (le `parse_qs` de Python le faisait avant 3.9.2). Le verrou
    dure aussi longtemps que le credential reste acceptable, jamais moins
    d'une heure. Swift lit `temp_url_expires` avec `int()` de
    Python et en prend la première occurrence : le verrou retient la plus
    lointaine, et une valeur illisible ici vaut la durée maximale.
-   L'expiration S3 n'est pas relue par le verrou : c'est celle que la
-   vérification de signature a lue, portée par l'`Admitted` ; sans
+   L'expiration S3 n'est pas relue par le verrou : c'est celle pour
+   laquelle la signature a été acceptée (`Verified::Presigned`) ; sans
    `Admitted`, le verrou répond 500 et ne pose rien. Quand une query se lit
    à la fois comme URL présignée S3 et comme TempURL, seule compte la
    lecture du stockage vers lequel la requête est routée : l'autre ne la
@@ -163,7 +163,7 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
    d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
    l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,
-   `PresignedQuery`.
+   `lock_duration`.
    Tests : `tests/ensure_write_once.rs` (dont un passage par `routes`, les
    deux middlewares dans leur ordre réel), `presigned.rs`, `admission.rs` et
    `middlewares/mod.rs` (unitaires).
@@ -251,10 +251,10 @@ l'absence de panic :
 - `write_once_key` : durée du verrou bornée, et le verrou est le nom de
   l'objet tel que le stockage le lit : un même nom a le même verrou quelle
   que soit sa graphie, deux noms distincts en UTF-8 valide n'en partagent
-  jamais un. Chaque entrée est admise deux fois, routée vers Swift puis
-  vers S3 : la durée couvre l'expiration de la TempURL dans le premier cas,
-  celle de l'URL présignée S3 telle que l'`Admitted` la porte dans le
-  second.
+  jamais un. Chaque entrée est admise routée vers Swift : elle est
+  verrouillée dès que Swift y lirait une expiration, et la durée couvre
+  cette expiration. Le verrou d'une URL présignée S3 ne se fuzze pas ici :
+  seule une signature valide en fait une.
 - `upstream_url` : l'hôte amont ne dépend pas de la requête, avant et après
   re-signature, et la requête re-signée porte le chemin et la query reçus,
   octet pour octet, moins les seules paires de signature. Jointe à une

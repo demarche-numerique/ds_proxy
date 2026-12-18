@@ -13,11 +13,23 @@ use crate::s3_config::S3Config;
 /// Clock skew tolerated around a signature's validity window, on both ends.
 pub const SIGNATURE_GRACE: Duration = Duration::from_mins(15);
 
+/// What a signature that validated was: the application's own, in its
+/// headers, or a presigned URL, with the time it stops being accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verified {
+    Header,
+    Presigned { until: DateTime<Utc> },
+}
+
 pub fn is_signature_valid_with_date(
     request: &HttpRequest,
     s3_config: &S3Config,
     now: DateTime<Utc>,
 ) -> bool {
+    verify(request, s3_config, now).is_some()
+}
+
+pub fn verify(request: &HttpRequest, s3_config: &S3Config, now: DateTime<Utc>) -> Option<Verified> {
     log::info!(
         "Verifying signature for {} {}",
         request.method(),
@@ -26,33 +38,37 @@ pub fn is_signature_valid_with_date(
 
     let Some(credential) = Credential::read(request) else {
         log::warn!("Presigned URL parameters on a request that is not one");
-        return false;
+        return None;
     };
     let headers = header_params(request);
 
-    let provided_signature = match credential.signature() {
-        Some(sig) => sig,
-        None => {
-            log::warn!("No signature found in request");
-            return false;
-        }
+    let Some(provided_signature) = credential.signature() else {
+        log::warn!("No signature found in request");
+        return None;
     };
-    let expires_in = credential.expires_in();
-    if matches!(credential, Credential::Presigned(_)) && expires_in.is_none() {
-        log::warn!("Missing or unreadable x-amz-expires on a presigned URL");
-        return false;
-    }
     let (Some(s3_date), Some(signed_pairs)) = (
         credential.date(),
         extract_signed_pairs(&credential, &headers),
     ) else {
         log::warn!("Missing or unreadable x-amz-date or SignedHeaders");
-        return false;
+        return None;
+    };
+
+    let expires_in = credential.expires_in();
+    let verified = match (&credential, expires_in) {
+        (Credential::Header(_), _) => Verified::Header,
+        (Credential::Presigned(_), Some(expires_in)) => Verified::Presigned {
+            until: expires_at(s3_date, expires_in)?,
+        },
+        (Credential::Presigned(_), None) => {
+            log::warn!("Missing or unreadable x-amz-expires on a presigned URL");
+            return None;
+        }
     };
 
     if !s3_date_is_valid(now, s3_date, expires_in) {
         log::warn!("S3 date is invalid or too far in the past/future");
-        return false;
+        return None;
     }
 
     let body = if let Some(sha) = headers.get("x-amz-content-sha256") {
@@ -78,14 +94,16 @@ pub fn is_signature_valid_with_date(
 
     let Ok((_, expected_signature)) = expected else {
         log::warn!("Request cannot be canonicalised");
-        return false;
+        return None;
     };
 
     log::debug!("Expected signature: {}", expected_signature);
     log::debug!("Provided signature: {}", provided_signature);
 
-    expected_signature.len() == provided_signature.len()
-        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes())
+    let matches = expected_signature.len() == provided_signature.len()
+        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes());
+
+    matches.then_some(verified)
 }
 
 /// What the client signed: the request line as received, without the
@@ -124,23 +142,6 @@ fn expires_at(s3_date: DateTime<Utc>, expires_in: Duration) -> Option<DateTime<U
     chrono::TimeDelta::from_std(expires_in)
         .ok()
         .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
-}
-
-/// When the presigned URL a request carries stops being accepted, read as
-/// the signature check reads it. None when the request does not carry both
-/// a date and an expiry. An expiry beyond the calendar never validates: it
-/// reads as the end of time, for a request nothing checked.
-pub fn s3_expires_at(request: &HttpRequest) -> Option<DateTime<Utc>> {
-    let credential = Credential::read(request)?;
-    let s3_date = credential.date()?;
-    let expires_in = credential.expires_in()?;
-
-    Some(expires_at(s3_date, expires_in).unwrap_or(DateTime::<Utc>::MAX_UTC))
-}
-
-/// Whether the signature check reads a request as a presigned URL.
-pub fn is_presigned(request: &HttpRequest) -> bool {
-    matches!(Credential::read(request), Some(Credential::Presigned(_)))
 }
 
 /// The other parameters a presigned URL carries in its query.
@@ -463,7 +464,6 @@ mod tests {
 
         assert!(!is_signature_valid_with_date(&request, &config(), now));
         assert!(!unsigned_amz_headers(&request).is_empty());
-        assert_eq!(s3_expires_at(&request), None);
     }
 
     // presigned_put with its signature sent in an Authorization header and
@@ -485,23 +485,36 @@ mod tests {
         assert!(!is_signature_valid_with_date(&request, &config(), now));
     }
 
-    // Only a presigned URL has an expiry: a header-signed request holds for
-    // the grace around its date, whatever else it carries.
+    // presigned_put and authorization_header: only a presigned URL has an
+    // expiry, a header-signed request holds for the grace around its date.
     #[test]
-    fn a_header_signed_request_has_no_expiry() {
-        let request = TestRequest::get()
-            .uri("/upstream/bucket/key")
-            .insert_header(("x-amz-date", "20251113T155445Z"))
-            .insert_header(("x-amz-expires", "604800"))
-            .to_http_request();
-        assert_eq!(s3_expires_at(&request), None);
-
-        let presigned = TestRequest::get()
-            .uri("/upstream/bucket/key?x-amz-signature=abc&x-amz-date=20251113T155445Z&x-amz-expires=60")
+    fn a_valid_signature_says_what_it_was() {
+        let presigned = TestRequest::put()
+            .uri("/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl")
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
             .to_http_request();
         assert_eq!(
-            s3_expires_at(&presigned),
-            Some(to_utc_datetime("20251113T155545Z"))
+            verify(&presigned, &config(), to_utc_datetime("20251113T155445Z")),
+            Some(Verified::Presigned {
+                until: to_utc_datetime("20251113T155545Z")
+            })
+        );
+
+        let header_signed = TestRequest::get()
+            .uri("/upstream/drive-media-storage/item/29f00a79-b2ff-49a4-b0d5-814863d21ea8/18-11-2025-a-18h35.ics")
+            .insert_header(("host", "937d7186e461.ngrok-free.app"))
+            .insert_header(("authorization", "AWS4-HMAC-SHA256 Credential=an_access_key/20251117/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=e09656ef6781f03e8eacd0c5a98c18c4a884254982b8a0043201aa6838e8792c"))
+            .insert_header(("x-amz-content-sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+            .insert_header(("x-amz-date", "20251117T151958Z"))
+            .to_http_request();
+        assert_eq!(
+            verify(
+                &header_signed,
+                &config(),
+                to_utc_datetime("20251117T151958Z")
+            ),
+            Some(Verified::Header)
         );
     }
 

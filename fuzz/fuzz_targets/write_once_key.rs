@@ -6,11 +6,9 @@ use ds_proxy::config::HttpConfig;
 use ds_proxy::http::middlewares::normalized_path;
 use ds_proxy::http::utils::admission::admit;
 use ds_proxy::http::utils::flavor::detect_flavor;
-use ds_proxy::http::utils::presigned::PresignedQuery;
+use ds_proxy::http::utils::presigned::lock_duration;
 use ds_proxy::keyring::Keyring;
-use aws_credential_types::Credentials;
 use ds_proxy::redis_config::RedisConfig;
-use ds_proxy::s3_config::S3Config;
 use ds_proxy::write_once_service::DEFAULT_LOCK_DURATION;
 use ds_proxy_fuzz::{now, request};
 use libfuzzer_sys::fuzz_target;
@@ -23,35 +21,21 @@ use url::{Url, form_urlencoded};
 
 const ONE_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
-// With S3 credentials every request is an S3 one, without them a Swift one.
-// Either way it is admitted unchecked.
-fn config(s3_config: Option<S3Config>) -> HttpConfig {
-    HttpConfig {
-        s3_upstream_base_url: Some(Url::parse("https://s3.example/").unwrap()),
-        swift_upstream_base_url: Some(Url::parse("https://swift.example/").unwrap()),
-        dual: false,
-        keyring: Keyring::new(HashMap::new()),
-        address: None,
-        socket_path: None,
-        local_encryption_directory: PathBuf::new(),
-        s3_config,
-        backend_connection_timeout: Duration::from_secs(1),
-        write_once: true,
-        redis_config: RedisConfig::default(),
-        bypass_ssl_certificate_check: false,
-    }
-}
-
-static S3_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| {
-    config(Some(S3Config::new(
-        Credentials::new("an_access_key", "a_secret_key", None, None, "fuzz"),
-        "eu-west-1".to_string(),
-        true,
-        None,
-    )))
+// Without S3 credentials every request is a Swift one, admitted unchecked.
+static SWIFT_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
+    s3_upstream_base_url: None,
+    swift_upstream_base_url: Some(Url::parse("https://swift.example/").unwrap()),
+    dual: false,
+    keyring: Keyring::new(HashMap::new()),
+    address: None,
+    socket_path: None,
+    local_encryption_directory: PathBuf::new(),
+    s3_config: None,
+    backend_connection_timeout: Duration::from_secs(1),
+    write_once: true,
+    redis_config: RedisConfig::default(),
+    bypass_ssl_certificate_check: false,
 });
-
-static SWIFT_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| config(None));
 
 // Swift's reading of temp_url_expires, after its tempurl middleware: the
 // first occurrence, pairs split on & and ; as Python's parse_qs did before
@@ -102,36 +86,23 @@ fuzz_target!(|data: &[u8]| {
     detect_flavor(&request);
 
     let query = request.uri().query().unwrap_or_default();
-    let presigned = PresignedQuery::parse(Some(query));
-
-    // Routed to S3, the lock outlives the presigned URL, as the signature
-    // check reads its expiry.
-    let admitted = admit(&request, &S3_CONFIG, now()).unwrap();
-    let lock_duration = presigned.lock_duration(&admitted, now());
-    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
-    if let Some(left) = admitted
-        .s3_expires_at()
-        .and_then(|end| (end - now()).to_std().ok())
-    {
-        assert!(
-            lock_duration >= left.min(ONE_YEAR),
-            "{:?} for {}",
-            lock_duration,
-            query
-        );
-    }
 
     // Routed to Swift, the lock outlives the TempURL, as Swift would read
     // its expiry.
     let admitted = admit(&request, &SWIFT_CONFIG, now()).unwrap();
-    let lock_duration = presigned.lock_duration(&admitted, now());
-    assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
-    if let Some(expiry) = swift_expiry(query) {
-        let left = expiry.saturating_sub(now().timestamp() as i128);
-        if left > 0 {
-            let left = Duration::from_secs(left.min(ONE_YEAR.as_secs() as i128) as u64);
-            assert!(lock_duration >= left, "{:?} for {}", lock_duration, query);
+    let lock_duration = lock_duration(&admitted, Some(query), now());
+    match (lock_duration, swift_expiry(query)) {
+        (Some(lock_duration), expiry) => {
+            assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
+            let left = expiry
+                .unwrap_or_default()
+                .saturating_sub(now().timestamp() as i128);
+            if left > 0 {
+                let left = Duration::from_secs(left.min(ONE_YEAR.as_secs() as i128) as u64);
+                assert!(lock_duration >= left, "{:?} for {}", lock_duration, query);
+            }
         }
+        (None, expiry) => assert_eq!(expiry, None, "no lock for {}", query),
     }
 
     // The storage decodes the path once and names the object after the

@@ -1,6 +1,6 @@
 use super::super::config::HttpConfig;
 use super::utils::admission::{Admitted, Refusal, admit};
-use super::utils::presigned::PresignedQuery;
+use super::utils::presigned::lock_duration;
 use crate::write_once_service::WriteOnceService;
 use actix_web::http::Uri;
 use actix_web::{
@@ -34,16 +34,11 @@ pub async fn ensure_write_once(
 
     let uri = req.uri();
 
-    // Only guard presigned/user-facing writes: a Swift TempURL for a
-    // request routed to Swift, an S3 presigned URL for one routed to S3.
-    let presigned = PresignedQuery::parse(uri.query());
-    if !presigned.is_presigned(&admitted) {
+    // Only a temporary URL is guarded. Its lock must outlive it, or the URL
+    // becomes replayable again once the lock expires.
+    let Some(lock_duration) = lock_duration(&admitted, uri.query(), Utc::now()) else {
         return next.call(req).await;
-    }
-
-    // The lock must outlive the credential, or the URL becomes replayable
-    // again once the lock expires.
-    let lock_duration = presigned.lock_duration(&admitted, Utc::now());
+    };
 
     let write_once_service = req
         .app_data::<web::Data<WriteOnceService>>()

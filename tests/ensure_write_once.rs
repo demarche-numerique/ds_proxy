@@ -6,6 +6,7 @@ use actix_web::rt::time::{sleep, timeout};
 use actix_web::web::resource;
 use actix_web::{App, HttpResponse, HttpServer, web};
 use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use ds_proxy::config::HttpConfig;
 use ds_proxy::http::middlewares::{ensure_write_once, verify_s3_signature};
 use ds_proxy::http::routes;
@@ -15,10 +16,11 @@ use ds_proxy::s3_config::S3Config;
 use ds_proxy::write_once_service::WriteOnceService;
 use std::net::SocketAddr;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
+use url::form_urlencoded::Serializer;
 mod helpers;
 pub use helpers::*;
 
@@ -69,19 +71,50 @@ fn swift_config() -> HttpConfig {
     }
 }
 
-// Every request is an S3 one, admitted unchecked.
+fn s3_credentials() -> S3Config {
+    S3Config::new(
+        Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
+        "eu-west-1".to_string(),
+        false,
+        None,
+    )
+}
+
+// Every request is an S3 one, and its signature is checked.
 fn s3_config() -> HttpConfig {
     HttpConfig {
         s3_upstream_base_url: Some(Url::parse("http://localhost:3333/jail/cell/").unwrap()),
         swift_upstream_base_url: None,
-        s3_config: Some(S3Config::new(
-            Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
-            "eu-west-1".to_string(),
-            true,
-            None,
-        )),
+        s3_config: Some(s3_credentials()),
         ..swift_config()
     }
+}
+
+const S3_HOST: (&str, &str) = ("host", "localhost");
+
+// `GET path` as the application presigns it now, over the host header.
+fn s3_presigned(path: &str, expires_in: u64) -> String {
+    let signable = SignableRequest::new(
+        "GET",
+        format!("http://ds-proxy{}", path),
+        std::iter::once(S3_HOST),
+        SignableBody::UnsignedPayload,
+    )
+    .unwrap();
+    let (instructions, _) = s3_credentials()
+        .sign(
+            SystemTime::now(),
+            signable,
+            Some(Duration::from_secs(expires_in)),
+        )
+        .unwrap();
+
+    let mut query = Serializer::new(String::new());
+    for (name, value) in instructions.params() {
+        query.append_pair(name, value);
+    }
+
+    format!("{}?{}", path, query.finish())
 }
 
 // Client disconnects only reach the middleware through a real connection.
@@ -254,25 +287,31 @@ mod tests {
 
         let app = test::init_service(actix_app).await;
 
-        // First request: an S3 presigned URL (x-amz-expires) should pass and lock
+        // First request: an S3 presigned URL should pass and lock
+        let presigned = s3_presigned("/s3-path", 60);
         let req = test::TestRequest::get()
-            .uri("/s3-path?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .uri(&presigned)
+            .insert_header(S3_HOST)
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
 
-        // Subsequent presigned writes on the same path are denied, whatever the
-        // parameter casing or encoding.
+        // Subsequent presigned writes on the same path are denied, whatever
+        // the encoding of the parameters the signature still holds for.
         let bypass_attempts = [
-            "/s3-path?X-Amz-Expires=60&X-Amz-Signature=abc", // identical
-            "/s3-path?x-amz-expires=60&x-amz-signature=def", // lowercased
-            "/s3-path?X-Amz%2DExpires=60&X-Amz-Signature=abc", // encoded expiry key
-            "/s3-path?X-Amz%2DExpires=60&X-Amz%2DSignature=abc", // both keys encoded
-            "/s3-path?X-Amz-Signature=abc",                  // signature without expiry
+            presigned.clone(),                                     // identical
+            presigned.replace("X-Amz-Expires", "X-Amz%2DExpires"), // encoded expiry key
+            presigned
+                .replace("X-Amz-Expires", "X-Amz%2DExpires")
+                .replace("X-Amz-Signature", "X-Amz%2DSignature"), // both keys encoded
+            s3_presigned("/s3-path", 120),                         // another URL, same object
         ];
 
-        for uri in bypass_attempts {
-            let req = test::TestRequest::get().uri(uri).to_request();
+        for uri in &bypass_attempts {
+            let req = test::TestRequest::get()
+                .uri(uri)
+                .insert_header(S3_HOST)
+                .to_request();
             let resp = test::try_call_service(&app, req).await;
             match resp {
                 Ok(resp) => panic!("Expected 403 for {}, got {}", uri, resp.status()),
@@ -353,12 +392,10 @@ mod tests {
 
         let app = test::init_service(actix_app).await;
 
-        let date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let uri = format!(
-            "/week-path?X-Amz-Date={}&X-Amz-Expires=604800&X-Amz-Signature=abc",
-            date
-        );
-        let req = test::TestRequest::get().uri(&uri).to_request();
+        let req = test::TestRequest::get()
+            .uri(&s3_presigned("/week-path", 604800))
+            .insert_header(S3_HOST)
+            .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
 
@@ -416,14 +453,16 @@ mod tests {
 
         // First request: passes and locks the object.
         let req = test::TestRequest::get()
-            .uri("/bucket/item/file?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .uri(&s3_presigned("/bucket/item/file", 60))
+            .insert_header(S3_HOST)
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
 
         // An encoded spelling decodes to the same object and is denied.
         let req = test::TestRequest::get()
-            .uri("/bucket/item/%66ile?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .uri(&s3_presigned("/bucket/item/%66ile", 60))
+            .insert_header(S3_HOST)
             .to_request();
         match test::try_call_service(&app, req).await {
             Ok(resp) => panic!("Expected 403, got {}", resp.status()),
@@ -432,7 +471,8 @@ mod tests {
 
         // A literal dot segment is a distinct object: its first write passes.
         let req = test::TestRequest::get()
-            .uri("/bucket/item/./file?X-Amz-Expires=60&X-Amz-Signature=abc")
+            .uri(&s3_presigned("/bucket/item/./file", 60))
+            .insert_header(S3_HOST)
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
