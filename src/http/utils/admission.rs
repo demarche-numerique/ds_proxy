@@ -66,7 +66,7 @@ pub fn admit(
     let query = Query::read(request.uri().query()).map_err(|_| Refusal::DisguisedSignatureName)?;
 
     let mut admitted = Admitted {
-        flavor: flavor(config, request),
+        flavor: flavor(config, request, &query),
         preflight: request.method() == Method::OPTIONS,
         s3_presigned_until: None,
         query,

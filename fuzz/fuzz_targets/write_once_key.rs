@@ -5,7 +5,6 @@ use chrono::NaiveDateTime;
 use ds_proxy::config::{HttpConfig, WriteOnce};
 use ds_proxy::http::middlewares::normalized_path;
 use ds_proxy::http::utils::admission::admit;
-use ds_proxy::http::utils::flavor::detect_flavor;
 use ds_proxy::http::utils::presigned::lock_duration;
 use ds_proxy::keyring::Keyring;
 use ds_proxy::redis_config::RedisConfig;
@@ -81,8 +80,6 @@ fuzz_target!(|data: &[u8]| {
     let Some(request) = request(data) else {
         return;
     };
-
-    detect_flavor(&request);
 
     let query = request.uri().query().unwrap_or_default();
 

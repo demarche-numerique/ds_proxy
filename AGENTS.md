@@ -111,6 +111,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    query qui en porte un sous une graphie encodée (`%xx`) est refusée en
    400, dans tous les modes, avant toute vérification, tout routage et
    tout verrou. Aucun lecteur ne peut ainsi la lire autrement qu'un autre.
+   En mode dual, le routage reconnaît une URL présignée sur la même `Query`
+   que la vérification : ce qui part vers S3 est ce qu'elle lit comme
+   signé, et une valeur qui contient un nom de signature n'en est pas un.
    `verify_s3_signature`, `admit`, `Query::read`, `Credential`,
    `verify`, `url_without_signature`,
    `sign_for_upstream`.
