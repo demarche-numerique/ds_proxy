@@ -2,7 +2,7 @@
 
 use actix_web::http::Uri;
 use chrono::NaiveDateTime;
-use ds_proxy::config::{HttpConfig, WriteOnce};
+use ds_proxy::config::{HttpConfig, Storages, SwiftStorage, WriteOnce};
 use ds_proxy::http::middlewares::normalized_path;
 use ds_proxy::http::utils::admission::admit;
 use ds_proxy::http::utils::presigned::lock_duration;
@@ -22,14 +22,13 @@ const ONE_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
 // Without S3 credentials every request is a Swift one, admitted unchecked.
 static SWIFT_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
-    s3_upstream_base_url: None,
-    swift_upstream_base_url: Some(Url::parse("https://swift.example/").unwrap()),
-    dual: false,
+    storages: Storages::Swift(SwiftStorage {
+        base_url: Url::parse("https://swift.example/").unwrap(),
+    }),
     keyring: Keyring::new(HashMap::new()),
     address: None,
     socket_path: None,
     local_encryption_directory: PathBuf::new(),
-    s3_config: None,
     backend_connection_timeout: Duration::from_secs(1),
     write_once: WriteOnce::On(RedisConfig::default()),
     bypass_ssl_certificate_check: false,

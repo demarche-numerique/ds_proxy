@@ -7,7 +7,9 @@ use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::{Method, StatusCode, header};
 use actix_web::{App, Error, test};
 use aws_credential_types::Credentials;
-use ds_proxy::config::{DEFAULT_CHUNK_SIZE, HttpConfig, WriteOnce};
+use ds_proxy::config::{
+    DEFAULT_CHUNK_SIZE, HttpConfig, S3Storage, Storages, SwiftStorage, WriteOnce,
+};
 use ds_proxy::crypto::header::PREFIX;
 use ds_proxy::crypto::{decode, encode, encrypted_content_length, read_ds_header};
 use ds_proxy::http::routes;
@@ -327,35 +329,30 @@ fn app(mode: Mode) -> App_ {
 
 fn config(mode: Mode) -> HttpConfig {
     let base = |flavor: &str| {
-        Some(Url::parse(&format!("http://127.0.0.1:{}/{}/", UPSTREAM.port, flavor)).unwrap())
+        Url::parse(&format!("http://127.0.0.1:{}/{}/", UPSTREAM.port, flavor)).unwrap()
     };
-    let s3_config = Some(S3Config::new(
-        Credentials::new("fuzz_proxy_key", "fuzz_proxy_secret", None, None, "fuzz"),
-        "eu-west-1".to_string(),
-        None,
-    ));
+    let s3 = S3Storage {
+        base_url: base("s3"),
+        config: S3Config::new(
+            Credentials::new("fuzz_proxy_key", "fuzz_proxy_secret", None, None, "fuzz"),
+            "eu-west-1".to_string(),
+            None,
+        ),
+    };
+    let swift = SwiftStorage {
+        base_url: base("swift"),
+    };
 
     HttpConfig {
-        s3_upstream_base_url: if mode == Mode::Swift {
-            None
-        } else {
-            base("s3")
+        storages: match mode {
+            Mode::Verifying => Storages::Dual { s3, swift },
+            Mode::Bypassing => Storages::S3(s3),
+            Mode::Swift => Storages::Swift(swift),
         },
-        swift_upstream_base_url: if mode == Mode::Bypassing {
-            None
-        } else {
-            base("swift")
-        },
-        dual: mode == Mode::Verifying,
         keyring: keyring(),
         address: None,
         socket_path: None,
         local_encryption_directory: PathBuf::from("/ds-proxy-fuzz-no-such-directory"),
-        s3_config: if mode == Mode::Swift {
-            None
-        } else {
-            s3_config
-        },
         backend_connection_timeout: Duration::from_secs(1),
         write_once: WriteOnce::Off {
             bypass_s3_signature_check: mode == Mode::Bypassing,

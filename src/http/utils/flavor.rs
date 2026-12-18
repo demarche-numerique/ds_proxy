@@ -1,6 +1,6 @@
 use actix_web::HttpRequest;
 
-use crate::config::HttpConfig;
+use crate::config::{S3Storage, Storages, SwiftStorage};
 use crate::http::utils::query::Query;
 
 /// Which storage API a given request speaks.
@@ -38,18 +38,24 @@ pub fn detect_flavor(req: &HttpRequest, query: &Query) -> Flavor {
     }
 }
 
-/// Which flavor a request is served as, decided once, when it is admitted:
-/// the handlers read it from `Admitted`. Per-request detection only happens in dual
-/// mode; in single mode every request is forced to the configured backend (S3
-/// when credentials are set, otherwise Swift), so unsigned clients keep
-/// working as before.
-pub fn flavor(config: &HttpConfig, req: &HttpRequest, query: &Query) -> Flavor {
-    if config.dual {
-        detect_flavor(req, query)
-    } else if config.s3_config.is_some() {
-        Flavor::S3
-    } else {
-        Flavor::Swift
+/// The storage a request is relayed to.
+pub(crate) enum Routed<'a> {
+    S3(&'a S3Storage),
+    Swift(&'a SwiftStorage),
+}
+
+/// Which storage a request goes to, decided once, when it is admitted.
+/// Per-request detection only happens in dual mode; in single mode every
+/// request goes to the configured storage, so unsigned clients keep working
+/// as before.
+pub(crate) fn route<'a>(storages: &'a Storages, req: &HttpRequest, query: &Query) -> Routed<'a> {
+    match storages {
+        Storages::S3(s3) => Routed::S3(s3),
+        Storages::Swift(swift) => Routed::Swift(swift),
+        Storages::Dual { s3, swift } => match detect_flavor(req, query) {
+            Flavor::S3 => Routed::S3(s3),
+            Flavor::Swift => Routed::Swift(swift),
+        },
     }
 }
 

@@ -41,23 +41,35 @@ pub struct EncryptConfig {
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
-    // Resolved upstream per flavor. In single mode exactly one is Some and every
-    // request uses it; in dual mode both are Some and requests are routed by
-    // their detected flavor.
-    pub s3_upstream_base_url: Option<Url>,
-    pub swift_upstream_base_url: Option<Url>,
-    // True only when both an S3 upstream and an explicit Swift upstream are
-    // configured together with S3 credentials: requests are then dispatched per
-    // their detected flavor. Otherwise the proxy serves a single backend.
-    pub dual: bool,
+    pub storages: Storages,
     pub keyring: Keyring,
     pub address: Option<SocketAddr>,
     pub socket_path: Option<PathBuf>,
     pub local_encryption_directory: PathBuf,
-    pub s3_config: Option<S3Config>,
     pub backend_connection_timeout: Duration,
     pub write_once: WriteOnce,
     pub bypass_ssl_certificate_check: bool,
+}
+
+/// The storages the proxy relays to: one, or both. With both, a request
+/// goes to S3 when it carries an S3 signature, to Swift otherwise. An S3
+/// storage always comes with the credentials to sign for it.
+#[derive(Debug, Clone)]
+pub enum Storages {
+    S3(S3Storage),
+    Swift(SwiftStorage),
+    Dual { s3: S3Storage, swift: SwiftStorage },
+}
+
+#[derive(Debug, Clone)]
+pub struct S3Storage {
+    pub base_url: Url,
+    pub config: S3Config,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwiftStorage {
+    pub base_url: Url,
 }
 
 /// Whether a temporary URL allows one successful PUT only. That takes
@@ -265,47 +277,52 @@ impl Config {
             // Dual mode requires an explicit Swift upstream *and* the ability to
             // sign S3 traffic. An explicit Swift upstream without credentials
             // degrades to Swift-only.
-            let dual = raw_swift_upstream.is_some() && s3_config.is_some();
-            if raw_swift_upstream.is_some() && s3_config.is_none() {
-                log::warn!(
-                    "--swift-upstream-url set without S3 credentials: running in Swift-only \
-                     mode (no S3 traffic)"
-                );
-            }
-
-            if s3_config.is_some() && s3_upstream_base_url.is_none() {
-                panic!(
+            let storages = match (s3_config, s3_upstream_base_url, swift_upstream_base_url) {
+                (Some(_), None, _) => panic!(
                     "S3 credentials provided but no S3 upstream: set --upstream-url \
                      or --s3-upstream-url"
-                );
-            }
-            if s3_config.is_none() && swift_upstream_base_url.is_none() {
-                panic!(
+                ),
+                (None, _, None) => panic!(
                     "No upstream configured: set --upstream-url, --s3-upstream-url \
                      or --swift-upstream-url"
-                );
-            }
+                ),
+                (Some(config), Some(base_url), Some(swift_base_url))
+                    if raw_swift_upstream.is_some() =>
+                {
+                    Storages::Dual {
+                        s3: S3Storage { base_url, config },
+                        swift: SwiftStorage {
+                            base_url: swift_base_url,
+                        },
+                    }
+                }
+                (Some(config), Some(base_url), _) => Storages::S3(S3Storage { base_url, config }),
+                (None, _, Some(base_url)) => {
+                    if raw_swift_upstream.is_some() {
+                        log::warn!(
+                            "--swift-upstream-url set without S3 credentials: running in \
+                             Swift-only mode (no S3 traffic)"
+                        );
+                    }
+                    Storages::Swift(SwiftStorage { base_url })
+                }
+            };
 
             log::info!(
                 "mode: {}",
-                if dual {
-                    "dual S3+Swift"
-                } else if s3_config.is_some() {
-                    "S3"
-                } else {
-                    "Swift"
+                match storages {
+                    Storages::Dual { .. } => "dual S3+Swift",
+                    Storages::S3(_) => "S3",
+                    Storages::Swift(_) => "Swift",
                 }
             );
 
             Config::Http(HttpConfig {
                 keyring,
-                s3_upstream_base_url,
-                swift_upstream_base_url,
-                dual,
+                storages,
                 address,
                 socket_path,
                 local_encryption_directory,
-                s3_config,
                 backend_connection_timeout,
                 write_once,
                 bypass_ssl_certificate_check,
@@ -418,22 +435,21 @@ pub(crate) mod tests {
         );
     }
 
+    pub(crate) fn base_url(url: &str) -> Url {
+        normalize_and_parse_upstream_url(url.to_string())
+    }
+
     pub(crate) fn default_config(upstream_base_url: &str) -> HttpConfig {
         let keyring = Keyring::new(HashMap::new());
 
         HttpConfig {
             keyring,
-            s3_upstream_base_url: Some(normalize_and_parse_upstream_url(
-                upstream_base_url.to_string(),
-            )),
-            swift_upstream_base_url: Some(normalize_and_parse_upstream_url(
-                upstream_base_url.to_string(),
-            )),
-            dual: false,
+            storages: Storages::Swift(SwiftStorage {
+                base_url: base_url(upstream_base_url),
+            }),
             address: Some("127.0.0.1:1234".to_socket_addrs().unwrap().next().unwrap()),
             socket_path: None,
             local_encryption_directory: PathBuf::from(DEFAULT_LOCAL_ENCRYPTION_DIRECTORY),
-            s3_config: None,
             backend_connection_timeout: Duration::from_secs(1),
             write_once: WriteOnce::Off {
                 bypass_s3_signature_check: false,

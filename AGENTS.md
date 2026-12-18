@@ -28,7 +28,9 @@ travailler sur le code sans casser ses garanties.
 - `src/crypto/` : format de fichier (en-tête ds + secretstream
   xchacha20poly1305 par chunks), encodeur et décodeur en streaming.
 - `src/config.rs` : lecture des flags et variables d'environnement, chemin
-  des fichiers `/local`.
+  des fichiers `/local`. `Storages` dit quels stockages sont servis (S3,
+  Swift ou les deux), un stockage S3 toujours avec ses credentials ;
+  `WriteOnce` porte la configuration Redis quand il est actif.
 - `src/upstream_url.rs` : `UpstreamUrl`, l'URL amont d'une requête. Elle
   se construit une fois, de la base de l'exploitant et de la ligne de
   requête reçue, et rend les seules URL que le proxy relaie, signe ou

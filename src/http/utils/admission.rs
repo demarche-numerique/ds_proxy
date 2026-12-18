@@ -3,7 +3,7 @@ use actix_web::http::Method;
 use chrono::{DateTime, Utc};
 
 use crate::config::HttpConfig;
-use crate::http::utils::flavor::{Flavor, flavor};
+use crate::http::utils::flavor::{Flavor, Routed, route};
 use crate::http::utils::presigned::TempUrl;
 use crate::http::utils::query::Query;
 use crate::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
@@ -91,34 +91,21 @@ pub fn admit(
 
     // Only S3-flavored requests are signature-checked; Swift requests
     // delegate auth to the upstream.
-    match flavor(config, request, &query) {
-        Flavor::Swift => {
-            let base = config
-                .swift_upstream_base_url
-                .as_ref()
-                .expect("a Swift request needs a Swift upstream");
-
-            Ok(Admitted {
-                upstream: upstream(base),
-                storage: Storage::Swift {
-                    temp_url: TempUrl::read(&query),
-                },
-            })
-        }
-        Flavor::S3 => {
-            let (base, s3_config) = config
-                .s3_upstream_base_url
-                .as_ref()
-                .zip(config.s3_config.as_ref())
-                .expect("an S3 request needs an S3 upstream and credentials");
-
+    match route(&config.storages, request, &query) {
+        Routed::Swift(swift) => Ok(Admitted {
+            upstream: upstream(&swift.base_url),
+            storage: Storage::Swift {
+                temp_url: TempUrl::read(&query),
+            },
+        }),
+        Routed::S3(s3) => {
             let signature = if request.method() == Method::OPTIONS {
                 S3Signature::Preflight
             } else if !config.write_once.checks_s3_signature() {
                 S3Signature::Unchecked
             } else {
                 let verified =
-                    verify(request, &query, s3_config, now).ok_or(Refusal::InvalidSignature)?;
+                    verify(request, &query, &s3.config, now).ok_or(Refusal::InvalidSignature)?;
 
                 // The signature only vouches for the headers the client
                 // signed. Every other x-amz- header would be re-signed by
@@ -133,9 +120,9 @@ pub fn admit(
             };
 
             Ok(Admitted {
-                upstream: upstream(base),
+                upstream: upstream(&s3.base_url),
                 storage: Storage::S3 {
-                    config: s3_config.clone(),
+                    config: s3.config.clone(),
                     signature,
                 },
             })
@@ -146,8 +133,8 @@ pub fn admit(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config::WriteOnce;
-    use crate::config::tests::default_config;
+    use crate::config::tests::{base_url, default_config};
+    use crate::config::{S3Storage, Storages, SwiftStorage, WriteOnce};
     use actix_web::test::TestRequest;
     use aws_credential_types::Credentials;
     use chrono::NaiveDateTime;
@@ -167,9 +154,16 @@ pub(crate) mod tests {
         )
     }
 
+    fn s3_storage() -> S3Storage {
+        S3Storage {
+            base_url: base_url("https://upstream.com/"),
+            config: s3_config(),
+        }
+    }
+
     fn checking_config() -> HttpConfig {
         let mut config = default_config("https://upstream.com/");
-        config.s3_config = Some(s3_config());
+        config.storages = Storages::S3(s3_storage());
         config
     }
 
@@ -242,7 +236,12 @@ pub(crate) mod tests {
         let now = at("20251113T155445Z");
 
         let mut dual = checking_config();
-        dual.dual = true;
+        dual.storages = Storages::Dual {
+            s3: s3_storage(),
+            swift: SwiftStorage {
+                base_url: base_url("https://swift.example/"),
+            },
+        };
 
         for config in [
             checking_config(),

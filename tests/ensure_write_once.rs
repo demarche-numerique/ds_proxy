@@ -7,7 +7,7 @@ use actix_web::web::resource;
 use actix_web::{App, HttpResponse, HttpServer, web};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
-use ds_proxy::config::{HttpConfig, WriteOnce};
+use ds_proxy::config::{HttpConfig, S3Storage, Storages, SwiftStorage, WriteOnce};
 use ds_proxy::http::middlewares::{ensure_write_once, verify_s3_signature};
 use ds_proxy::http::routes;
 use ds_proxy::keyring_utils::load_keyring;
@@ -56,14 +56,13 @@ const PRESIGNED: &str = "?temp_url_sig=abc&temp_url_expires=9999999999";
 // No S3 credentials: the signature check admits every request unchecked.
 fn swift_config() -> HttpConfig {
     HttpConfig {
-        s3_upstream_base_url: None,
-        swift_upstream_base_url: Some(Url::parse("http://localhost:3333/jail/cell/").unwrap()),
-        dual: false,
+        storages: Storages::Swift(SwiftStorage {
+            base_url: Url::parse("http://localhost:3333/jail/cell/").unwrap(),
+        }),
         keyring: load_keyring(DS_KEYRING, PASSWORD.to_string()),
         address: None,
         socket_path: None,
         local_encryption_directory: std::env::temp_dir(),
-        s3_config: None,
         backend_connection_timeout: Duration::from_secs(1),
         write_once: WriteOnce::On(RedisConfig::default()),
         bypass_ssl_certificate_check: false,
@@ -81,9 +80,10 @@ fn s3_credentials() -> S3Config {
 // Every request is an S3 one, and its signature is checked.
 fn s3_config() -> HttpConfig {
     HttpConfig {
-        s3_upstream_base_url: Some(Url::parse("http://localhost:3333/jail/cell/").unwrap()),
-        swift_upstream_base_url: None,
-        s3_config: Some(s3_credentials()),
+        storages: Storages::S3(S3Storage {
+            base_url: Url::parse("http://localhost:3333/jail/cell/").unwrap(),
+            config: s3_credentials(),
+        }),
         ..swift_config()
     }
 }
