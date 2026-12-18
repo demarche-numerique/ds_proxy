@@ -15,9 +15,11 @@ travailler sur le code sans casser ses garanties.
   `encrypt_to_file` / `fetch_file` (endpoints `/local`).
 - `src/http/middlewares/mod.rs` : `verify_s3_signature` (auth des requêtes
   S3), `ensure_write_once` (verrou Redis sur les URL présignées d'écriture).
-- `src/http/utils/` : `admission` (`admit` décide une fois du flavor, vérifie
-  la signature et rend un `Admitted`, que le verrou write-once et les
-  handlers lisent), `query` (`Query`, la query de la requête, découpée et
+- `src/http/utils/` : `admission` (`admit` décide une fois du stockage visé,
+  vérifie la signature et rend un `Admitted` : l'URL amont, et pour ce
+  stockage seulement ce qu'il lui faut — credentials et signature pour S3,
+  TempURL pour Swift. Le verrou write-once et les handlers ne lisent que
+  lui), `query` (`Query`, la query de la requête, découpée et
   décodée une seule fois par `admit` ; la vérification de signature, le
   verrou et l'URL amont lui demandent chacun leur lecture),
   `verify_signature` (vérification SigV4 entrante),
@@ -136,7 +138,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    forme de chemin ne puisse changer de schéma, d'hôte ou de port.
    `UpstreamUrl` est la seule dérivation : la re-signature et la cible de
    connexion lui demandent leur URL, elles ne relisent pas celle que porte
-   la requête sortante. `UpstreamUrl`, `route`, `sign_for_upstream`.
+   la requête sortante. `admit` la construit, de la base du stockage visé,
+   et les handlers la lisent dans l'`Admitted`. `UpstreamUrl`, `admit`,
+   `sign_for_upstream`.
    Tests : `upstream_url.rs` (`test_ssrf_*`, `test_dialed_at`),
    `s3_helper.rs`, `tests/traversal_attack.rs`, `tests/connect_url.rs`.
    Fuzz : `upstream_url`.
@@ -160,7 +164,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    signature a validé : l'`Admitted` en porte l'expiration, et n'en porte
    pour aucune autre requête. Vers Swift, c'est `temp_url_sig` ou
    `temp_url_expires` dans la query, clés décodées, `;` compté comme
-   séparateur (le `parse_qs` de Python le faisait avant 3.9.2). Le verrou
+   séparateur (le `parse_qs` de Python le faisait avant 3.9.2) : `admit`
+   lit la TempURL et l'`Admitted` la porte, pour une requête Swift
+   seulement. Le verrou
    dure aussi longtemps que le credential reste acceptable, jamais moins
    d'une heure. Swift lit `temp_url_expires` avec `int()` de
    Python et en prend la première occurrence : le verrou retient la plus

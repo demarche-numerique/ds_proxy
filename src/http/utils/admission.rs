@@ -4,49 +4,72 @@ use chrono::{DateTime, Utc};
 
 use crate::config::HttpConfig;
 use crate::http::utils::flavor::{Flavor, flavor};
+use crate::http::utils::presigned::TempUrl;
 use crate::http::utils::query::Query;
 use crate::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
+use crate::s3_config::S3Config;
+use crate::upstream_url::UpstreamUrl;
 
-/// What the proxy settled about a request before relaying it. Only `admit`
-/// builds one, and what follows reads it instead of the request: the handlers
-/// to route and sign, the write-once guard to time its lock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the proxy settled about a request before relaying it: where it
+/// goes, and on what credential. Only `admit` builds one, and what follows
+/// reads it instead of the request and the configuration: the handlers to
+/// relay and sign, the write-once guard to time its lock.
+#[derive(Debug, Clone)]
 pub struct Admitted {
-    flavor: Flavor,
-    preflight: bool,
-    s3_presigned_until: Option<DateTime<Utc>>,
-    query: Query,
+    upstream: UpstreamUrl,
+    storage: Storage,
+}
+
+/// The storage a request is relayed to, with what that storage needs.
+#[derive(Debug, Clone)]
+pub(crate) enum Storage {
+    /// Relayed as is: Swift authenticates it. Its TempURL, if it has one.
+    Swift { temp_url: Option<TempUrl> },
+    /// Relayed signed with the proxy's credentials, but a preflight.
+    S3 {
+        config: S3Config,
+        signature: S3Signature,
+    },
+}
+
+/// What the proxy knows of the signature of a request relayed to S3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum S3Signature {
+    /// A CORS preflight carries no credential by design: nothing checked
+    /// it, so it must not be signed.
+    Preflight,
+    /// The signature check is bypassed.
+    Unchecked,
+    Checked(Verified),
 }
 
 impl Admitted {
-    /// The query of the request, read once.
-    pub fn query(&self) -> &Query {
-        &self.query
+    pub fn upstream(&self) -> &UpstreamUrl {
+        &self.upstream
     }
 
     pub fn flavor(&self) -> Flavor {
-        self.flavor
+        match self.storage {
+            Storage::Swift { .. } => Flavor::Swift,
+            Storage::S3 { .. } => Flavor::S3,
+        }
     }
 
-    /// A CORS preflight carries no credential by design: nothing checked
-    /// it, so it must not be signed.
-    pub fn is_preflight(&self) -> bool {
-        self.preflight
-    }
-
-    /// When the S3 presigned URL of the request stops being accepted. Only
-    /// a presigned URL whose signature validated has one.
-    pub fn s3_presigned_until(&self) -> Option<DateTime<Utc>> {
-        self.s3_presigned_until
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     #[cfg(test)]
-    pub(crate) fn s3_presigned(until: DateTime<Utc>, query: &str) -> Self {
+    pub(crate) fn s3_presigned(until: DateTime<Utc>) -> Self {
         Admitted {
-            flavor: Flavor::S3,
-            preflight: false,
-            s3_presigned_until: Some(until),
-            query: Query::read(Some(query)).unwrap(),
+            upstream: crate::upstream_url::tests::upstream_url(
+                "https://upstream.com/",
+                "/upstream/bucket/key",
+            ),
+            storage: Storage::S3 {
+                config: tests::s3_config(),
+                signature: S3Signature::Checked(Verified::Presigned { until }),
+            },
         }
     }
 }
@@ -64,45 +87,67 @@ pub fn admit(
     now: DateTime<Utc>,
 ) -> Result<Admitted, Refusal> {
     let query = Query::read(request.uri().query()).map_err(|_| Refusal::DisguisedSignatureName)?;
-
-    let mut admitted = Admitted {
-        flavor: flavor(config, request, &query),
-        preflight: request.method() == Method::OPTIONS,
-        s3_presigned_until: None,
-        query,
-    };
+    let upstream = |base| UpstreamUrl::new(base, request.uri().path(), &query);
 
     // Only S3-flavored requests are signature-checked; Swift requests
     // delegate auth to the upstream.
-    if admitted.flavor == Flavor::S3
-        && !admitted.preflight
-        && let Some(s3_config) = &config.s3_config
-        && config.write_once.checks_s3_signature()
-    {
-        match verify(request, &admitted.query, s3_config, now) {
-            None => return Err(Refusal::InvalidSignature),
-            Some(Verified::Presigned { until }) => admitted.s3_presigned_until = Some(until),
-            Some(Verified::Header) => (),
-        }
+    match flavor(config, request, &query) {
+        Flavor::Swift => {
+            let base = config
+                .swift_upstream_base_url
+                .as_ref()
+                .expect("a Swift request needs a Swift upstream");
 
-        // The signature only vouches for the headers the client signed.
-        // Every other x-amz- header would be re-signed by the proxy with
-        // its own credentials, so refuse them like S3 does.
-        let unsigned = unsigned_amz_headers(request, &admitted.query);
-        if !unsigned.is_empty() {
-            return Err(Refusal::UnsignedHeaders(unsigned));
+            Ok(Admitted {
+                upstream: upstream(base),
+                storage: Storage::Swift {
+                    temp_url: TempUrl::read(&query),
+                },
+            })
+        }
+        Flavor::S3 => {
+            let (base, s3_config) = config
+                .s3_upstream_base_url
+                .as_ref()
+                .zip(config.s3_config.as_ref())
+                .expect("an S3 request needs an S3 upstream and credentials");
+
+            let signature = if request.method() == Method::OPTIONS {
+                S3Signature::Preflight
+            } else if !config.write_once.checks_s3_signature() {
+                S3Signature::Unchecked
+            } else {
+                let verified =
+                    verify(request, &query, s3_config, now).ok_or(Refusal::InvalidSignature)?;
+
+                // The signature only vouches for the headers the client
+                // signed. Every other x-amz- header would be re-signed by
+                // the proxy with its own credentials, so refuse them like
+                // S3 does.
+                let unsigned = unsigned_amz_headers(request, &query);
+                if !unsigned.is_empty() {
+                    return Err(Refusal::UnsignedHeaders(unsigned));
+                }
+
+                S3Signature::Checked(verified)
+            };
+
+            Ok(Admitted {
+                upstream: upstream(base),
+                storage: Storage::S3 {
+                    config: s3_config.clone(),
+                    signature,
+                },
+            })
         }
     }
-
-    Ok(admitted)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::WriteOnce;
     use crate::config::tests::default_config;
-    use crate::s3_config::S3Config;
     use actix_web::test::TestRequest;
     use aws_credential_types::Credentials;
     use chrono::NaiveDateTime;
@@ -114,13 +159,17 @@ mod tests {
         DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
     }
 
-    fn checking_config() -> HttpConfig {
-        let mut config = default_config("https://upstream.com/");
-        config.s3_config = Some(S3Config::new(
+    pub(crate) fn s3_config() -> S3Config {
+        S3Config::new(
             Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
             "eu-west-1".to_string(),
             None,
-        ));
+        )
+    }
+
+    fn checking_config() -> HttpConfig {
+        let mut config = default_config("https://upstream.com/");
+        config.s3_config = Some(s3_config());
         config
     }
 
@@ -129,6 +178,13 @@ mod tests {
             .uri(PRESIGNED_PUT)
             .insert_header(("host", "localhost:4444"))
             .insert_header(("x-amz-acl", "private"))
+    }
+
+    fn s3_signature(admitted: &Admitted) -> S3Signature {
+        match admitted.storage() {
+            Storage::S3 { signature, .. } => *signature,
+            Storage::Swift { .. } => panic!("admitted to Swift"),
+        }
     }
 
     #[test]
@@ -140,9 +196,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(admitted.flavor(), Flavor::S3);
-        assert!(!admitted.is_preflight());
-        assert_eq!(admitted.s3_presigned_until(), Some(at("20251113T155545Z")));
+        assert_eq!(
+            s3_signature(&admitted),
+            S3Signature::Checked(Verified::Presigned {
+                until: at("20251113T155545Z")
+            })
+        );
+        assert_eq!(
+            admitted.upstream().as_received(),
+            format!(
+                "https://upstream.com{}",
+                &PRESIGNED_PUT["/upstream".len()..]
+            )
+        );
     }
 
     // Only a signature that validated makes a presigned URL: a request
@@ -161,8 +227,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(admitted.flavor(), Flavor::S3);
-        assert_eq!(admitted.s3_presigned_until(), None);
+        assert_eq!(s3_signature(&admitted), S3Signature::Unchecked);
     }
 
     // Whatever storage it is for: nothing is checked, routed or locked on
@@ -178,7 +243,6 @@ mod tests {
 
         let mut dual = checking_config();
         dual.dual = true;
-        dual.swift_upstream_base_url = dual.s3_upstream_base_url.clone();
 
         for config in [
             checking_config(),
@@ -186,8 +250,8 @@ mod tests {
             default_config("https://upstream.com/"),
         ] {
             assert_eq!(
-                admit(&request, &config, now),
-                Err(Refusal::DisguisedSignatureName)
+                admit(&request, &config, now).unwrap_err(),
+                Refusal::DisguisedSignatureName
             );
         }
     }
@@ -202,16 +266,16 @@ mod tests {
             .insert_header(("x-amz-acl", "private"))
             .to_http_request();
         assert_eq!(
-            admit(&other_object, &checking_config(), now),
-            Err(Refusal::InvalidSignature)
+            admit(&other_object, &checking_config(), now).unwrap_err(),
+            Refusal::InvalidSignature
         );
 
         let unsigned_header = presigned_put()
             .insert_header(("x-amz-tagging", "owner=someone"))
             .to_http_request();
         assert_eq!(
-            admit(&unsigned_header, &checking_config(), now),
-            Err(Refusal::UnsignedHeaders(vec!["x-amz-tagging".to_string()]))
+            admit(&unsigned_header, &checking_config(), now).unwrap_err(),
+            Refusal::UnsignedHeaders(vec!["x-amz-tagging".to_string()])
         );
     }
 
@@ -224,7 +288,24 @@ mod tests {
 
         let admitted = admit(&preflight, &checking_config(), at("20251113T155445Z")).unwrap();
 
-        assert_eq!(admitted.flavor(), Flavor::S3);
-        assert!(admitted.is_preflight());
+        assert_eq!(s3_signature(&admitted), S3Signature::Preflight);
+    }
+
+    #[test]
+    fn a_swift_request_carries_its_tempurl() {
+        let config = default_config("https://upstream.com/");
+        let now = at("20251113T155445Z");
+        let admit = |uri: &str| {
+            admit(&TestRequest::put().uri(uri).to_http_request(), &config, now).unwrap()
+        };
+
+        assert!(matches!(
+            admit("/upstream/c/o?temp_url_sig=abc&temp_url_expires=1700000000").storage(),
+            Storage::Swift { temp_url: Some(_) }
+        ));
+        assert!(matches!(
+            admit("/upstream/c/o").storage(),
+            Storage::Swift { temp_url: None }
+        ));
     }
 }

@@ -426,7 +426,9 @@ pub(crate) mod tests {
             s3_upstream_base_url: Some(normalize_and_parse_upstream_url(
                 upstream_base_url.to_string(),
             )),
-            swift_upstream_base_url: None,
+            swift_upstream_base_url: Some(normalize_and_parse_upstream_url(
+                upstream_base_url.to_string(),
+            )),
             dual: false,
             address: Some("127.0.0.1:1234".to_socket_addrs().unwrap().next().unwrap()),
             socket_path: None,

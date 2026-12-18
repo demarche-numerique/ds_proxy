@@ -15,11 +15,9 @@ pub use simple_proxy::simple_proxy;
 // shared import between handlers
 use super::super::config::HttpConfig;
 use super::super::crypto::*;
-use super::utils::admission::Admitted;
-use super::utils::flavor::Flavor;
+use super::utils::admission::{Admitted, S3Signature, Storage};
 use super::utils::s3_helper::sign_request;
 use super::utils::*;
-use crate::upstream_url::UpstreamUrl;
 use actix_web::http::{StatusCode, header};
 use actix_web::{Error, HttpRequest, HttpResponse, HttpResponseBuilder, web};
 use awc::error::SendRequestError;
@@ -52,29 +50,24 @@ pub static FETCH_REQUEST_HEADERS_TO_REMOVE: [header::HeaderName; 2] = [
 // unsigned: signing it would lend the proxy's credentials to a request
 // nobody authenticated. It still needs the upstream's Host, which
 // sign_request would otherwise have set.
-pub fn sign_for_upstream(
-    config: &HttpConfig,
-    admitted: &Admitted,
-    upstream: &UpstreamUrl,
-    req: ClientRequest,
-) -> Result<ClientRequest, Error> {
-    let (Flavor::S3, Some(s3_config)) = (admitted.flavor(), &config.s3_config) else {
+pub fn sign_for_upstream(admitted: &Admitted, req: ClientRequest) -> Result<ClientRequest, Error> {
+    let Storage::S3 { config, signature } = admitted.storage() else {
         return Ok(req);
     };
 
-    let dialed = match &s3_config.connect_base_url {
+    let upstream = admitted.upstream();
+    let dialed = match &config.connect_base_url {
         Some(connect) => upstream.dialed_at(connect),
         None => upstream.clone(),
     };
 
-    if admitted.is_preflight() {
-        Ok(req
+    match signature {
+        S3Signature::Preflight => Ok(req
             .insert_header(("host", upstream.host()))
-            .uri(dialed.as_received()))
-    } else {
-        sign_request(req, upstream, s3_config)
+            .uri(dialed.as_received())),
+        S3Signature::Unchecked | S3Signature::Checked(_) => sign_request(req, upstream, config)
             .map(|signed| signed.uri(dialed.without_s3_signature()))
-            .ok_or_else(|| actix_web::error::ErrorBadGateway("upstream URL too long"))
+            .ok_or_else(|| actix_web::error::ErrorBadGateway("upstream URL too long")),
     }
 }
 

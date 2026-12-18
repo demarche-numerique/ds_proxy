@@ -1,9 +1,7 @@
 use actix_web::HttpRequest;
 
 use crate::config::HttpConfig;
-use crate::http::utils::admission::Admitted;
 use crate::http::utils::query::Query;
-use crate::upstream_url::UpstreamUrl;
 
 /// Which storage API a given request speaks.
 ///
@@ -53,17 +51,6 @@ pub fn flavor(config: &HttpConfig, req: &HttpRequest, query: &Query) -> Flavor {
     } else {
         Flavor::Swift
     }
-}
-
-/// The upstream URL to forward an admitted request to.
-pub fn route(config: &HttpConfig, admitted: &Admitted, req: &HttpRequest) -> UpstreamUrl {
-    let base = match admitted.flavor() {
-        Flavor::S3 => config.s3_upstream_base_url.as_ref(),
-        Flavor::Swift => config.swift_upstream_base_url.as_ref(),
-    }
-    .expect("upstream for the resolved flavor must be configured");
-
-    UpstreamUrl::new(base, req.uri().path(), admitted.query())
 }
 
 #[cfg(test)]

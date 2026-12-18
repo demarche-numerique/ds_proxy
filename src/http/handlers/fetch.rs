@@ -1,5 +1,5 @@
 use super::*;
-use crate::http::utils::{flavor::route, partial_extractor::*};
+use crate::http::utils::partial_extractor::*;
 use actix_files::HttpRange;
 use actix_web::http::StatusCode;
 
@@ -9,7 +9,7 @@ pub async fn fetch(
     client: web::Data<Client>,
     config: web::Data<HttpConfig>,
 ) -> Result<HttpResponse, Error> {
-    let get_url = route(&config, &admitted, &req);
+    let get_url = admitted.upstream();
 
     let mut fetch_req = client
         .request_from(get_url.as_received(), req.head())
@@ -24,7 +24,7 @@ pub async fn fetch(
         fetch_req.headers_mut().remove(header);
     }
 
-    let mut res = sign_for_upstream(&config, &admitted, &get_url, fetch_req)?
+    let mut res = sign_for_upstream(&admitted, fetch_req)?
         .send()
         .await
         .map_err(|e| upstream_error(&req, e))?;
