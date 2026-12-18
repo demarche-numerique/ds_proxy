@@ -224,6 +224,37 @@ pub(crate) mod tests {
         assert_eq!(s3_signature(&admitted), S3Signature::Unchecked);
     }
 
+    #[test]
+    fn a_header_listed_as_signed_that_the_signature_does_not_cover_is_refused() {
+        let now = at("20251113T155445Z");
+        let listing = |name: &str| {
+            TestRequest::put()
+                .uri(&format!(
+                    "{PRESIGNED_PUT}&x-amz-signedheaders=host%3Bx-amz-acl%3B{name}"
+                ))
+                .insert_header(("host", "localhost:4444"))
+                .insert_header(("x-amz-acl", "private"))
+        };
+
+        for name in ["x-amz-user-agent", "x-amz-checksum-mode", "user-agent"] {
+            let sent = listing(name)
+                .insert_header((name, "anything"))
+                .to_http_request();
+
+            assert_eq!(
+                admit(&sent, &checking_config(), now).unwrap_err(),
+                Refusal::InvalidSignature,
+                "{name}"
+            );
+        }
+
+        let absent = listing("x-amz-meta-absent").to_http_request();
+        assert_eq!(
+            admit(&absent, &checking_config(), now).unwrap_err(),
+            Refusal::InvalidSignature
+        );
+    }
+
     // Whatever storage it is for: nothing is checked, routed or locked on
     // a query that would not read the same everywhere.
     #[test]

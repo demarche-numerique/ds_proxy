@@ -128,8 +128,14 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    `x-amz-*` absent de `SignedHeaders` est refusé en 403, comme le fait S3
    (`x-amz-content-sha256` toléré). Sans cela, la re-signature avec les
    credentials du proxy donnerait du poids à un en-tête que personne n'a
-   autorisé. La query relayée est celle que le client a envoyée, octet pour
-   octet, moins les paires dont la clé figure dans
+   autorisé. `SignedHeaders` ne vaut que si la signature attendue couvre
+   exactement les en-têtes qu'il nomme : la signature se recalcule avec
+   `aws-sigv4`, un signataire, qui écarte certains en-têtes quoi qu'on lui
+   donne (entre autres `user-agent`, et pour une URL présignée
+   `x-amz-user-agent` et `x-amz-checksum-mode`) ; une liste qui en nomme
+   un, ou qui nomme un en-tête absent de la requête, est refusée
+   (`covered_header_names`). La query relayée est celle que le client a
+   envoyée, octet pour octet, moins les paires dont la clé figure dans
    `S3_SIGNATURE_RELATED_KEYS` (signature et sommes de contrôle).
    `unsigned_amz_headers`,
    `sign_request` (préfixe `x-amz-`), `Query::without_s3_signature`.

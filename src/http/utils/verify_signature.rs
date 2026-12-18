@@ -1,6 +1,7 @@
 use actix_web::HttpRequest;
 use aws_sigv4::http_request::SignableBody;
 use aws_sigv4::http_request::SignableRequest;
+use aws_sigv4::http_request::SigningInstructions;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -97,10 +98,17 @@ pub fn verify(
     )
     .and_then(|signable| s3_config.sign(s3_date.into(), signable, expires_in));
 
-    let Ok((_, expected_signature)) = expected else {
+    let Ok((instructions, expected_signature)) = expected else {
         log::warn!("Request cannot be canonicalised");
         return None;
     };
+
+    let mut listed = credential.signed_header_names()?;
+    listed.sort();
+    if covered_header_names(&instructions) != Some(listed) {
+        log::warn!("SignedHeaders lists headers the signature does not cover");
+        return None;
+    }
 
     log::debug!("Expected signature: {}", expected_signature);
     log::debug!("Provided signature: {}", provided_signature);
@@ -218,16 +226,36 @@ impl<'a> Credential<'a> {
     fn signed_header_names(&self) -> Option<Vec<String>> {
         let header_list = match self {
             Credential::Presigned(query) => query.s3_param("x-amz-signedheaders")?,
-            Credential::Header(headers) => headers
-                .get("authorization")?
-                .split(',')
-                .find(|part| part.trim().starts_with("SignedHeaders="))?
-                .trim()
-                .trim_start_matches("SignedHeaders="),
+            Credential::Header(headers) => signed_headers_of(headers.get("authorization")?)?,
         };
 
         Some(header_list.split(';').map(|h| h.to_lowercase()).collect())
     }
+}
+
+fn signed_headers_of(authorization: &str) -> Option<&str> {
+    authorization
+        .split(',')
+        .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
+}
+
+/// The headers the expected signature covers, sorted. aws-sigv4 is a
+/// signer: it leaves some headers out whatever it is handed, and adds
+/// others. A request is only accepted when its own list says the same.
+fn covered_header_names(instructions: &SigningInstructions) -> Option<Vec<String>> {
+    let presigned = instructions
+        .params()
+        .iter()
+        .find(|(name, _)| *name == "X-Amz-SignedHeaders")
+        .map(|(_, list)| list.as_ref());
+    let list = presigned.or_else(|| {
+        instructions
+            .headers()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, authorization)| signed_headers_of(authorization))
+    })?;
+
+    Some(list.split(';').map(str::to_string).collect())
 }
 
 // A header sent several times enters the canonical request as its values
