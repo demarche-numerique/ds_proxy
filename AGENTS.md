@@ -129,12 +129,20 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    Tests : `upstream_url.rs` (`test_ssrf_*`, `test_dialed_at`),
    `s3_helper.rs`, `tests/traversal_attack.rs`, `tests/connect_url.rs`.
    Fuzz : `upstream_url`.
-5. **Une URL présignée d'écriture ne réussit qu'une fois par objet.** Le
-   verrou Redis est calculé sur le chemin décodé une fois (`%2F` compris),
-   les segments `.` et `..` et l'antislash gardés littéraux : c'est ainsi
-   que S3, Swift et l'API S3 d'OpenIO identifient un objet, octet par octet,
-   sans rien normaliser. Toutes les graphies qui décodent à l'identique
-   partagent donc un verrou — Swift signe sa TempURL sur ce chemin décodé —,
+5. **Une URL temporaire ne permet qu'un seul PUT réussi pendant sa
+   validité.** Une URL temporaire est une URL présignée S3 ou une TempURL
+   Swift. Une requête qui n'en porte pas n'est pas concernée par le
+   write-once, quel que soit le mode : c'est le cas d'un PUT que
+   l'application signe par en-tête. La validité d'une URL présignée S3 est
+   celle que la vérification de signature fait respecter : sans elle, pas
+   de write-once (voir le déploiement de référence). Le verrou porte sur
+   l'objet, pas sur l'URL, et dure au moins une heure : une autre URL
+   temporaire émise pour le même objet dans cet intervalle est refusée
+   aussi. Le verrou Redis est calculé sur le chemin décodé une fois (`%2F`
+   compris), les segments `.` et `..` et l'antislash gardés littéraux :
+   c'est ainsi que S3, Swift et l'API S3 d'OpenIO identifient un objet,
+   octet par octet, sans rien normaliser. Toutes les graphies qui décodent
+   à l'identique partagent donc un verrou — Swift signe sa TempURL sur ce chemin décodé —,
    tandis que deux objets réellement distincts gardent des verrous distincts.
    Une requête est reconnue présignée sur le credential du stockage vers
    lequel elle est routée. Vers S3, c'est une URL présignée telle que la
