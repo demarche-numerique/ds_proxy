@@ -33,7 +33,7 @@ impl WriteOnceService {
             .arg(&key)
             .arg("true")
             .arg("EX")
-            .arg(duration.as_secs().max(1))
+            .arg(ttl_seconds(duration))
             .arg("NX")
             .query_async(&mut conn)
             .await
@@ -56,5 +56,24 @@ impl WriteOnceService {
             .get()
             .await
             .map_err(|e| format!("Failed to get Redis connection: {}", e))
+    }
+}
+
+/// Redis counts a lock in whole seconds: rounded up, at least one.
+fn ttl_seconds(duration: Duration) -> u64 {
+    let started_second = u64::from(duration.subsec_nanos() > 0);
+    (duration.as_secs() + started_second).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_never_ends_before_the_duration_asked() {
+        assert_eq!(ttl_seconds(Duration::from_secs(3600)), 3600);
+        assert_eq!(ttl_seconds(Duration::from_millis(3_600_001)), 3601);
+        assert_eq!(ttl_seconds(Duration::from_millis(999)), 1);
+        assert_eq!(ttl_seconds(Duration::ZERO), 1);
     }
 }
