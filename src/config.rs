@@ -239,6 +239,18 @@ impl Config {
                 ),
             };
 
+            if write_once
+                && s3_config
+                    .as_ref()
+                    .is_some_and(|s3_config| s3_config.bypass_signature_check)
+            {
+                panic!(
+                    "--write-once cannot be combined with --bypass-s3-signature-check: \
+                     without the check, the proxy does not enforce the expiry of an S3 \
+                     presigned URL, so no lock can outlast it"
+                );
+            }
+
             // Dual mode requires an explicit Swift upstream *and* the ability to
             // sign S3 traffic. An explicit Swift upstream without credentials
             // degrades to Swift-only.
