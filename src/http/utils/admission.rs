@@ -46,13 +46,14 @@ impl Admitted {
             flavor: Flavor::S3,
             preflight: false,
             s3_presigned_until: Some(until),
-            query: Query::read(Some(query)),
+            query: Query::read(Some(query)).unwrap(),
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
+    DisguisedSignatureName,
     InvalidSignature,
     UnsignedHeaders(Vec<String>),
 }
@@ -62,11 +63,13 @@ pub fn admit(
     config: &HttpConfig,
     now: DateTime<Utc>,
 ) -> Result<Admitted, Refusal> {
+    let query = Query::read(request.uri().query()).map_err(|_| Refusal::DisguisedSignatureName)?;
+
     let mut admitted = Admitted {
         flavor: flavor(config, request),
         preflight: request.method() == Method::OPTIONS,
         s3_presigned_until: None,
-        query: Query::read(request.uri().query()),
+        query,
     };
 
     // Only S3-flavored requests are signature-checked; Swift requests
@@ -160,6 +163,33 @@ mod tests {
 
         assert_eq!(admitted.flavor(), Flavor::S3);
         assert_eq!(admitted.s3_presigned_until(), None);
+    }
+
+    // Whatever storage it is for: nothing is checked, routed or locked on
+    // a query that would not read the same everywhere.
+    #[test]
+    fn an_encoded_signature_name_is_refused() {
+        let request = TestRequest::put()
+            .uri(&PRESIGNED_PUT.replace("x-amz-signature", "x-amz%2Dsignature"))
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .to_http_request();
+        let now = at("20251113T155445Z");
+
+        let mut dual = checking_config();
+        dual.dual = true;
+        dual.swift_upstream_base_url = dual.s3_upstream_base_url.clone();
+
+        for config in [
+            checking_config(),
+            dual,
+            default_config("https://upstream.com/"),
+        ] {
+            assert_eq!(
+                admit(&request, &config, now),
+                Err(Refusal::DisguisedSignatureName)
+            );
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub(crate) mod tests {
         UpstreamUrl::new(
             &Url::parse(base).unwrap(),
             received.path(),
-            &Query::read(received.query()),
+            &Query::read(received.query()).unwrap(),
         )
     }
 

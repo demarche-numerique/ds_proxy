@@ -51,7 +51,12 @@ fuzz_target!(|data: &[u8]| {
     };
     let base = Url::parse("https://storage.example:8443/jail/").unwrap();
 
-    let upstream = UpstreamUrl::new(&base, request.uri().path(), &query(&request));
+    // A signature name written encoded is refused before anything is routed.
+    let Some(query) = query(&request) else {
+        return;
+    };
+
+    let upstream = UpstreamUrl::new(&base, request.uri().path(), &query);
     for url in [upstream.as_received(), upstream.without_s3_signature()] {
         assert_eq!(Url::parse(&url).unwrap().origin(), base.origin());
     }

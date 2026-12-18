@@ -87,11 +87,14 @@ fuzz_target!(|data: &[u8]| {
     let query = request.uri().query().unwrap_or_default();
 
     // Routed to Swift, the lock outlives the TempURL, as Swift would read
-    // its expiry.
-    let admitted = admit(&request, &SWIFT_CONFIG, now()).unwrap();
-    let lock_duration = lock_duration(&admitted, now());
+    // its expiry. A request that is not admitted is not relayed: it needs
+    // no lock.
+    let lock_duration = admit(&request, &SWIFT_CONFIG, now())
+        .ok()
+        .map(|admitted| lock_duration(&admitted, now()));
     match (lock_duration, swift_expiry(query)) {
-        (Some(lock_duration), expiry) => {
+        (None, _) => (),
+        (Some(Some(lock_duration)), expiry) => {
             assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));
             let left = expiry
                 .unwrap_or_default()
@@ -101,7 +104,7 @@ fuzz_target!(|data: &[u8]| {
                 assert!(lock_duration >= left, "{:?} for {}", lock_duration, query);
             }
         }
-        (None, expiry) => assert_eq!(expiry, None, "no lock for {}", query),
+        (Some(None), expiry) => assert_eq!(expiry, None, "no lock for {}", query),
     }
 
     // The storage decodes the path once and names the object after the

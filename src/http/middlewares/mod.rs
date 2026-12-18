@@ -7,7 +7,7 @@ use actix_web::{
     Error, HttpMessage,
     body::MessageBody,
     dev::{Payload, ServiceRequest, ServiceResponse},
-    error::{ErrorForbidden, ErrorInternalServerError, ErrorUnauthorized},
+    error::{ErrorBadRequest, ErrorForbidden, ErrorInternalServerError, ErrorUnauthorized},
     middleware::Next,
     web,
 };
@@ -181,6 +181,16 @@ pub async fn verify_s3_signature(
         Ok(admitted) => {
             service_request.extensions_mut().insert(admitted);
             next.call(service_request).await
+        }
+        Err(Refusal::DisguisedSignatureName) => {
+            log::warn!(
+                "Percent-encoded signature parameter name for {} {}",
+                service_request.method(),
+                service_request.path()
+            );
+            Err(ErrorBadRequest(
+                "The name of a signature parameter must not be percent-encoded",
+            ))
         }
         Err(Refusal::InvalidSignature) => {
             log::warn!(

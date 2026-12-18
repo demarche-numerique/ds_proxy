@@ -15,30 +15,45 @@ pub struct Query {
 struct Pair {
     // as received, byte for byte
     raw: String,
+    // as written, in lowercase: not decoded
     name: String,
     value: String,
 }
 
+/// A parameter whose name only reads as one of a signature once decoded.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DisguisedSignatureName;
+
 impl Query {
-    pub fn read(query: Option<&str>) -> Self {
+    /// The name of a signature parameter counts as written, whatever its
+    /// case: no client percent-encodes it. A query that holds one under an
+    /// encoded spelling is not read at all, so that no reader can take it
+    /// for something else than the next one does.
+    pub fn read(query: Option<&str>) -> Result<Self, DisguisedSignatureName> {
         let pairs = query
             .filter(|query| !query.is_empty())
             .into_iter()
             .flat_map(|query| query.split('&'))
             .map(|raw| {
-                let (name, value) = form_urlencoded::parse(raw.as_bytes())
+                let (decoded, value) = form_urlencoded::parse(raw.as_bytes())
                     .next()
                     .unwrap_or_default();
+                let decoded = decoded.to_lowercase();
+                let name = raw.split('=').next().unwrap_or_default().to_lowercase();
 
-                Pair {
-                    raw: raw.to_string(),
-                    name: name.to_lowercase(),
-                    value: value.into_owned(),
+                if decoded != name && S3_SIGNATURE_RELATED_KEYS.contains(&decoded.as_str()) {
+                    return Err(DisguisedSignatureName);
                 }
-            })
-            .collect();
 
-        Query { pairs }
+                Ok(Pair {
+                    raw: raw.to_string(),
+                    name,
+                    value: value.into_owned(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(Query { pairs })
     }
 
     /// The query as received, None when there is none.
@@ -92,35 +107,33 @@ impl Query {
 mod tests {
     use super::*;
 
+    fn read(query: &str) -> Query {
+        Query::read(Some(query)).unwrap()
+    }
+
     #[test]
     fn a_query_is_given_back_as_received() {
         for query in ["a=1", "uploads&p=a%20b;c&&q=%7E", "=&=", "a=1&"] {
-            assert_eq!(
-                Query::read(Some(query)).as_received().as_deref(),
-                Some(query)
-            );
+            assert_eq!(read(query).as_received().as_deref(), Some(query));
         }
-        assert_eq!(Query::read(None).as_received(), None);
-        assert_eq!(Query::read(Some("")).as_received(), None);
+        assert_eq!(Query::read(None).unwrap().as_received(), None);
+        assert_eq!(read("").as_received(), None);
     }
 
     #[test]
     fn the_pairs_kept_without_the_signature_keep_their_bytes() {
-        let query = Query::read(Some("uploads&p=a%20b;c&&X-Amz-Signature=abc&q=%7E"));
-
         assert_eq!(
-            query.without_s3_signature().as_deref(),
+            read("uploads&p=a%20b;c&&X-Amz-Signature=abc&q=%7E")
+                .without_s3_signature()
+                .as_deref(),
             Some("uploads&p=a%20b;c&&q=%7E")
         );
-        assert_eq!(
-            Query::read(Some("X-Amz-Signature=abc")).without_s3_signature(),
-            None
-        );
+        assert_eq!(read("X-Amz-Signature=abc").without_s3_signature(), None);
     }
 
     #[test]
     fn an_s3_parameter_is_read_decoded_whatever_its_case() {
-        let query = Query::read(Some("X-Amz-SignedHeaders=host%3Bx-amz-acl&q=x-amz-date"));
+        let query = read("X-Amz-SignedHeaders=host%3Bx-amz-acl&q=x-amz-date");
 
         assert_eq!(
             query.s3_param("x-amz-signedheaders"),
@@ -129,9 +142,41 @@ mod tests {
         assert_eq!(query.s3_param("x-amz-date"), None);
     }
 
+    // Rails, boto and the S3 documentation all write these names as they
+    // are. An encoded spelling is refused instead of being read one way
+    // here and another way there.
     #[test]
-    fn swift_also_splits_on_semicolons() {
-        let query = Query::read(Some("filename=a;temp_url%5Fsig=abc"));
+    fn a_signature_name_only_counts_as_written() {
+        for query in [
+            "X-Amz%2DSignature=abc",
+            "a=1&%58-Amz-Date=20251113T155445Z",
+            "x-amz-expire%73=60",
+            "x-amz%2Dchecksum-mode=ENABLED",
+            "%53ignature=abc",
+        ] {
+            assert_eq!(
+                Query::read(Some(query)),
+                Err(DisguisedSignatureName),
+                "{}",
+                query
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoded_name_that_is_not_one_of_a_signature_is_read() {
+        for query in [
+            "q=X-Amz%2DSignature",
+            "temp_url%5Fsig=abc",
+            "p%61rtNumber=1",
+        ] {
+            assert_eq!(read(query).as_received().as_deref(), Some(query));
+        }
+    }
+
+    #[test]
+    fn swift_also_splits_on_semicolons_and_decodes_names() {
+        let query = read("filename=a;temp_url%5Fsig=abc");
 
         assert_eq!(
             query.swift_params(),

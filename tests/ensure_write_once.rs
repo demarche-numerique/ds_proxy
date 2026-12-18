@@ -294,26 +294,29 @@ mod tests {
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
 
-        // Subsequent presigned writes on the same path are denied, whatever
-        // the encoding of the parameters the signature still holds for.
+        // Subsequent presigned writes on the same path are denied, and a
+        // parameter name written encoded is refused before any lock is read.
         let bypass_attempts = [
-            presigned.clone(),                                     // identical
-            presigned.replace("X-Amz-Expires", "X-Amz%2DExpires"), // encoded expiry key
-            presigned
-                .replace("X-Amz-Expires", "X-Amz%2DExpires")
-                .replace("X-Amz-Signature", "X-Amz%2DSignature"), // both keys encoded
-            s3_presigned("/s3-path", 120),                         // another URL, same object
+            (presigned.clone(), 403),             // identical
+            (s3_presigned("/s3-path", 120), 403), // another URL, same object
+            (presigned.replace("X-Amz-Expires", "X-Amz%2DExpires"), 400),
+            (
+                presigned
+                    .replace("X-Amz-Expires", "X-Amz%2DExpires")
+                    .replace("X-Amz-Signature", "X-Amz%2DSignature"),
+                400,
+            ),
         ];
 
-        for uri in &bypass_attempts {
+        for (uri, status) in &bypass_attempts {
             let req = test::TestRequest::get()
                 .uri(uri)
                 .insert_header(S3_HOST)
                 .to_request();
             let resp = test::try_call_service(&app, req).await;
             match resp {
-                Ok(resp) => panic!("Expected 403 for {}, got {}", uri, resp.status()),
-                Err(err) => assert_eq!(err.error_response().status(), 403),
+                Ok(resp) => panic!("Expected {} for {}, got {}", status, uri, resp.status()),
+                Err(err) => assert_eq!(err.error_response().status(), *status, "{}", uri),
             }
         }
     }

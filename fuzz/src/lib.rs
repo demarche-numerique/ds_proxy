@@ -81,8 +81,9 @@ pub fn request(data: &[u8]) -> Option<HttpRequest> {
     Some(parsed.request.to_http_request())
 }
 
-pub fn query(request: &HttpRequest) -> Query {
-    Query::read(request.uri().query())
+// None for a query the proxy refuses to read.
+pub fn query(request: &HttpRequest) -> Option<Query> {
+    Query::read(request.uri().query()).ok()
 }
 
 // What httparse lets through in a header name: HeaderName alone is laxer

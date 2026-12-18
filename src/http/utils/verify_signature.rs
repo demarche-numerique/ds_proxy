@@ -24,9 +24,8 @@ pub fn is_signature_valid_with_date(
     s3_config: &S3Config,
     now: DateTime<Utc>,
 ) -> bool {
-    let query = Query::read(request.uri().query());
-
-    verify(request, &query, s3_config, now).is_some()
+    Query::read(request.uri().query())
+        .is_ok_and(|query| verify(request, &query, s3_config, now).is_some())
 }
 
 /// `query` is the query of `request`, as `admit` read it.
@@ -297,13 +296,13 @@ mod tests {
     }
 
     fn unsigned(request: &HttpRequest) -> Vec<String> {
-        unsigned_amz_headers(request, &Query::read(request.uri().query()))
+        unsigned_amz_headers(request, &Query::read(request.uri().query()).unwrap())
     }
 
     fn verified(request: &HttpRequest, now: &str) -> Option<Verified> {
         verify(
             request,
-            &Query::read(request.uri().query()),
+            &Query::read(request.uri().query()).unwrap(),
             &config(),
             to_utc_datetime(now),
         )

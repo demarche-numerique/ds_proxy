@@ -106,8 +106,12 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    présignée a une expiration, et elle en a toujours une ; une requête qui
    porte les autres paramètres d'une URL présignée sans sa signature en
    query est refusée. La valeur d'un en-tête signé ne se lit que dans les
-   en-têtes.
-   `verify_s3_signature`, `admit`, `Credential`,
+   en-têtes. Le nom d'un paramètre de signature compte tel qu'il est écrit,
+   casse ignorée, comme l'écrivent la documentation S3, Rails et boto : une
+   query qui en porte un sous une graphie encodée (`%xx`) est refusée en
+   400, dans tous les modes, avant toute vérification, tout routage et
+   tout verrou. Aucun lecteur ne peut ainsi la lire autrement qu'un autre.
+   `verify_s3_signature`, `admit`, `Query::read`, `Credential`,
    `verify`, `url_without_signature`,
    `sign_for_upstream`.
    Tests : `verify_signature.rs` (unitaires), `check_s3_signature`.

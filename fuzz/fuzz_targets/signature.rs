@@ -12,5 +12,7 @@ fuzz_target!(|data: &[u8]| {
     let config = s3_config("a_secret_no_seed_was_signed_with");
 
     assert!(!is_signature_valid_with_date(&request, &config, now()));
-    unsigned_amz_headers(&request, &query(&request));
+    if let Some(query) = query(&request) {
+        unsigned_amz_headers(&request, &query);
+    }
 });
