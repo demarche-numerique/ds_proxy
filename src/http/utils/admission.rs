@@ -4,19 +4,26 @@ use chrono::{DateTime, Utc};
 
 use crate::config::HttpConfig;
 use crate::http::utils::flavor::{Flavor, flavor};
+use crate::http::utils::query::Query;
 use crate::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
 
 /// What the proxy settled about a request before relaying it. Only `admit`
 /// builds one, and what follows reads it instead of the request: the handlers
 /// to route and sign, the write-once guard to time its lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted {
     flavor: Flavor,
     preflight: bool,
     s3_presigned_until: Option<DateTime<Utc>>,
+    query: Query,
 }
 
 impl Admitted {
+    /// The query of the request, read once.
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
     pub fn flavor(&self) -> Flavor {
         self.flavor
     }
@@ -34,11 +41,12 @@ impl Admitted {
     }
 
     #[cfg(test)]
-    pub(crate) fn s3_presigned(until: DateTime<Utc>) -> Self {
+    pub(crate) fn s3_presigned(until: DateTime<Utc>, query: &str) -> Self {
         Admitted {
             flavor: Flavor::S3,
             preflight: false,
             s3_presigned_until: Some(until),
+            query: Query::read(Some(query)),
         }
     }
 }
@@ -58,6 +66,7 @@ pub fn admit(
         flavor: flavor(config, request),
         preflight: request.method() == Method::OPTIONS,
         s3_presigned_until: None,
+        query: Query::read(request.uri().query()),
     };
 
     // Only S3-flavored requests are signature-checked; Swift requests
@@ -67,7 +76,7 @@ pub fn admit(
         && let Some(s3_config) = &config.s3_config
         && config.write_once.checks_s3_signature()
     {
-        match verify(request, s3_config, now) {
+        match verify(request, &admitted.query, s3_config, now) {
             None => return Err(Refusal::InvalidSignature),
             Some(Verified::Presigned { until }) => admitted.s3_presigned_until = Some(until),
             Some(Verified::Header) => (),
@@ -76,7 +85,7 @@ pub fn admit(
         // The signature only vouches for the headers the client signed.
         // Every other x-amz- header would be re-signed by the proxy with
         // its own credentials, so refuse them like S3 does.
-        let unsigned = unsigned_amz_headers(request);
+        let unsigned = unsigned_amz_headers(request, &admitted.query);
         if !unsigned.is_empty() {
             return Err(Refusal::UnsignedHeaders(unsigned));
         }

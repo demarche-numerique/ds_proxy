@@ -9,10 +9,10 @@
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::time::Duration;
-use url::form_urlencoded;
 
 use crate::http::utils::admission::Admitted;
 use crate::http::utils::flavor::Flavor;
+use crate::http::utils::query::Query;
 use crate::http::utils::verify_signature::SIGNATURE_GRACE;
 use crate::write_once_service::DEFAULT_LOCK_DURATION;
 
@@ -30,14 +30,10 @@ const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 ///
 /// A query may read as both an S3 presigned URL and a TempURL. Only the
 /// storage the request is routed to sees it: its reading times the lock.
-pub fn lock_duration(
-    admitted: &Admitted,
-    query: Option<&str>,
-    now: DateTime<Utc>,
-) -> Option<Duration> {
+pub fn lock_duration(admitted: &Admitted, now: DateTime<Utc>) -> Option<Duration> {
     let left = match admitted.flavor() {
         Flavor::S3 => remaining(admitted.s3_presigned_until()?, now),
-        Flavor::Swift => TempUrl::read(query)?.left(now),
+        Flavor::Swift => TempUrl::read(admitted.query())?.left(now),
     };
 
     Some(left.max(DEFAULT_LOCK_DURATION).min(MAX_LOCK_DURATION))
@@ -50,12 +46,10 @@ struct TempUrl {
 
 impl TempUrl {
     /// None when the query holds neither a TempURL signature nor an expiry.
-    fn read(query: Option<&str>) -> Option<Self> {
-        // A semicolon separates pairs too for Swift: Python's parse_qs,
-        // which it reads a TempURL with, split on it before 3.9.2.
-        let query = query.unwrap_or_default().replace(';', "&");
-        let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.to_lowercase(), v.into_owned()))
+    fn read(query: &Query) -> Option<Self> {
+        let pairs: Vec<(String, String)> = query
+            .swift_params()
+            .into_iter()
             .filter(|(key, _)| TEMP_URL_KEYS.contains(&key.as_str()))
             .collect();
 
@@ -126,7 +120,7 @@ mod tests {
             .to_http_request();
         let admitted = admit(&request, &default_config("https://upstream.com/"), at(now)).unwrap();
 
-        lock_duration(&admitted, request.uri().query(), at(now))
+        lock_duration(&admitted, at(now))
     }
 
     fn is_locked(query: &str) -> bool {
@@ -136,7 +130,7 @@ mod tests {
     // The lock of a request routed to S3 whose presigned URL validated.
     // Its query is not read: `query` stands for whatever it carries.
     fn s3_lock(until: &str, query: &str, now: &str) -> Duration {
-        lock_duration(&Admitted::s3_presigned(at(until)), Some(query), at(now)).unwrap()
+        lock_duration(&Admitted::s3_presigned(at(until), query), at(now)).unwrap()
     }
 
     #[test]

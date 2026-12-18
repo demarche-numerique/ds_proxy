@@ -5,6 +5,7 @@ use actix_web::test::TestRequest;
 use actix_web::web::Bytes;
 use aws_credential_types::Credentials;
 use chrono::{DateTime, NaiveDateTime, Utc};
+use ds_proxy::http::utils::query::Query;
 use ds_proxy::s3_config::S3Config;
 use futures::stream::{self, Stream};
 use std::convert::Infallible;
@@ -78,6 +79,10 @@ pub fn request(data: &[u8]) -> Option<HttpRequest> {
     }
 
     Some(parsed.request.to_http_request())
+}
+
+pub fn query(request: &HttpRequest) -> Query {
+    Query::read(request.uri().query())
 }
 
 // What httparse lets through in a header name: HeaderName alone is laxer

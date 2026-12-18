@@ -1,7 +1,6 @@
-use actix_web::http::Uri;
 use url::Url;
 
-use crate::http::utils::s3_helper::query_without_s3_signature;
+use crate::http::utils::query::Query;
 
 /// Where a request is relayed: a base the operator configured, then the
 /// path and query of the request as received.
@@ -15,12 +14,12 @@ pub struct UpstreamUrl {
     // always ends with '/'
     base: Url,
     tail: String,
-    query: Option<String>,
+    query: Query,
 }
 
 impl UpstreamUrl {
-    pub fn new(base: &Url, received: &Uri) -> Self {
-        let path = received.path();
+    /// `path` and `query` are those of the request line as received.
+    pub fn new(base: &Url, path: &str, query: &Query) -> Self {
         let tail = path
             .strip_prefix("/upstream/")
             .or_else(|| path.strip_prefix("/upstream"))
@@ -29,23 +28,19 @@ impl UpstreamUrl {
         UpstreamUrl {
             base: base.clone(),
             tail: tail.to_string(),
-            query: received
-                .query()
-                .filter(|query| !query.is_empty())
-                .map(str::to_string),
+            query: query.clone(),
         }
     }
 
     /// The request as received, on the upstream.
     pub fn as_received(&self) -> String {
-        self.with_query(self.query.as_deref())
+        self.with_query(self.query.as_received())
     }
 
     /// The same, less the pairs of the client's own S3 signature: what the
     /// proxy signs with its credentials.
     pub fn without_s3_signature(&self) -> String {
-        let kept = self.query.as_deref().and_then(query_without_s3_signature);
-        self.with_query(kept.as_deref())
+        self.with_query(self.query.without_s3_signature())
     }
 
     /// The Host the upstream expects, whatever address is dialed.
@@ -70,7 +65,7 @@ impl UpstreamUrl {
         }
     }
 
-    fn with_query(&self, query: Option<&str>) -> String {
+    fn with_query(&self, query: Option<String>) -> String {
         match query {
             Some(query) => format!("{}{}?{}", self.base, self.tail, query),
             None => format!("{}{}", self.base, self.tail),
@@ -93,7 +88,13 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn upstream_url(base: &str, received: &str) -> UpstreamUrl {
-        UpstreamUrl::new(&Url::parse(base).unwrap(), &received.parse().unwrap())
+        let received: actix_web::http::Uri = received.parse().unwrap();
+
+        UpstreamUrl::new(
+            &Url::parse(base).unwrap(),
+            received.path(),
+            &Query::read(received.query()),
+        )
     }
 
     fn as_received(base: &str, received: &str) -> String {

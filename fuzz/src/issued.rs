@@ -12,7 +12,7 @@ use std::time::Duration;
 use url::Url;
 use url::form_urlencoded::Serializer;
 
-use crate::{now, request, s3_config};
+use crate::{now, query, request, s3_config};
 
 // The presigned PUT of fuzz/seeds/requests/presigned_put.
 pub const PATH: &str =
@@ -48,7 +48,7 @@ pub fn presign(method: &str, path: &str) -> Option<String> {
 
 pub fn accepted(request: &HttpRequest) -> bool {
     is_signature_valid_with_date(request, &s3_config("a_secret_key"), now())
-        && unsigned_amz_headers(request).is_empty()
+        && unsigned_amz_headers(request, &query(request)).is_empty()
 }
 
 // Whatever the proxy accepts on the strength of an issued URL is the
@@ -64,7 +64,12 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
         normalized_path(issued.uri())
     );
     assert!(matches!(
-        verify(accepted_request, &s3_config("a_secret_key"), now()),
+        verify(
+            accepted_request,
+            &query(accepted_request),
+            &s3_config("a_secret_key"),
+            now()
+        ),
         Some(Verified::Presigned { .. })
     ));
 }
@@ -73,7 +78,7 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
 // whether or not empty pairs sit around its own.
 fn upstream_target(request: &HttpRequest) -> (String, Vec<(String, String)>) {
     let base = Url::parse("https://storage.example/").unwrap();
-    let upstream: Uri = UpstreamUrl::new(&base, request.uri())
+    let upstream: Uri = UpstreamUrl::new(&base, request.uri().path(), &query(request))
         .without_s3_signature()
         .parse()
         .unwrap();

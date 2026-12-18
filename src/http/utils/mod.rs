@@ -4,6 +4,7 @@ pub mod admission;
 pub mod flavor;
 pub mod partial_extractor;
 pub mod presigned;
+pub mod query;
 pub mod s3_helper;
 pub mod verify_signature;
 

@@ -3,7 +3,7 @@
 use actix_web::http::Uri;
 use ds_proxy::http::utils::s3_helper::sign_request;
 use ds_proxy::upstream_url::UpstreamUrl;
-use ds_proxy_fuzz::{request, s3_config};
+use ds_proxy_fuzz::{query, request, s3_config};
 use libfuzzer_sys::fuzz_target;
 use url::{Url, form_urlencoded};
 
@@ -51,7 +51,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let base = Url::parse("https://storage.example:8443/jail/").unwrap();
 
-    let upstream = UpstreamUrl::new(&base, request.uri());
+    let upstream = UpstreamUrl::new(&base, request.uri().path(), &query(&request));
     for url in [upstream.as_received(), upstream.without_s3_signature()] {
         assert_eq!(Url::parse(&url).unwrap().origin(), base.origin());
     }

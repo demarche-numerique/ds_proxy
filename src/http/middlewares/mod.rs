@@ -23,7 +23,7 @@ pub async fn ensure_write_once(
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
     // Nothing is locked for a request the signature check did not see.
-    let Some(admitted) = req.extensions().get::<Admitted>().copied() else {
+    let Some(admitted) = req.extensions().get::<Admitted>().cloned() else {
         log::error!(
             "write-once guard reached before the signature check for {} {}",
             req.method(),
@@ -32,11 +32,9 @@ pub async fn ensure_write_once(
         return Err(ErrorInternalServerError("request not admitted"));
     };
 
-    let uri = req.uri();
-
     // Only a temporary URL is guarded. Its lock must outlive it, or the URL
     // becomes replayable again once the lock expires.
-    let Some(lock_duration) = lock_duration(&admitted, uri.query(), Utc::now()) else {
+    let Some(lock_duration) = lock_duration(&admitted, Utc::now()) else {
         return next.call(req).await;
     };
 
@@ -45,7 +43,7 @@ pub async fn ensure_write_once(
         .unwrap()
         .clone();
 
-    let path = normalized_path(uri);
+    let path = normalized_path(req.uri());
 
     // key was set before, early return and deny access because we only write once
     let lock = match write_once_service.lock(&path, lock_duration).await {

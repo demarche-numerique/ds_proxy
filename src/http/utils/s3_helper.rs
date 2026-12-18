@@ -1,13 +1,13 @@
-use actix_web::http::Uri;
 use awc::ClientRequest;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use std::time::SystemTime;
-use url::form_urlencoded;
 
 use crate::s3_config::S3Config;
 use crate::upstream_url::UpstreamUrl;
 
-const S3_SIGNATURE_RELATED_KEYS: [&str; 18] = [
+/// What carries a client's signature, as query parameters or as headers:
+/// the proxy drops them before it signs with its own credentials.
+pub(crate) const S3_SIGNATURE_RELATED_KEYS: [&str; 18] = [
     "awsaccesskeyid",
     "signature",
     "expires",
@@ -81,33 +81,6 @@ fn sign_request_with_time(
     log::debug!("Signed request {:?}", req);
 
     Some(req)
-}
-
-/// The path and query as received, less the pairs of the signature itself.
-pub fn path_and_query_without_s3_signature(uri: &Uri) -> String {
-    match uri.query().and_then(query_without_s3_signature) {
-        Some(kept) => format!("{}?{}", uri.path(), kept),
-        None => uri.path().to_string(),
-    }
-}
-
-/// A query less the pairs of the signature itself, None when no pair is
-/// left. It does not go through `url::Url`: the kept pairs keep their
-/// bytes, and only the key of each pair is decoded, to be recognised.
-pub fn query_without_s3_signature(query: &str) -> Option<String> {
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            form_urlencoded::parse(pair.as_bytes())
-                .all(|(k, _)| !S3_SIGNATURE_RELATED_KEYS.contains(&k.to_lowercase().as_str()))
-        })
-        .collect();
-
-    if kept.is_empty() {
-        None
-    } else {
-        Some(kept.join("&"))
-    }
 }
 
 #[cfg(test)]

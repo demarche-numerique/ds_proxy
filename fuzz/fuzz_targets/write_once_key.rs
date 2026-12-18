@@ -89,7 +89,7 @@ fuzz_target!(|data: &[u8]| {
     // Routed to Swift, the lock outlives the TempURL, as Swift would read
     // its expiry.
     let admitted = admit(&request, &SWIFT_CONFIG, now()).unwrap();
-    let lock_duration = lock_duration(&admitted, Some(query), now());
+    let lock_duration = lock_duration(&admitted, now());
     match (lock_duration, swift_expiry(query)) {
         (Some(lock_duration), expiry) => {
             assert!((DEFAULT_LOCK_DURATION..=ONE_YEAR).contains(&lock_duration));

@@ -53,7 +53,7 @@ pub fn route(config: &HttpConfig, admitted: &Admitted, req: &HttpRequest) -> Ups
     }
     .expect("upstream for the resolved flavor must be configured");
 
-    UpstreamUrl::new(base, req.uri())
+    UpstreamUrl::new(base, req.uri().path(), admitted.query())
 }
 
 fn is_s3_signed(req: &HttpRequest) -> bool {

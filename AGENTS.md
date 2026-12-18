@@ -17,7 +17,10 @@ travailler sur le code sans casser ses garanties.
   S3), `ensure_write_once` (verrou Redis sur les URL présignées d'écriture).
 - `src/http/utils/` : `admission` (`admit` décide une fois du flavor, vérifie
   la signature et rend un `Admitted`, que le verrou write-once et les
-  handlers lisent), `verify_signature` (vérification SigV4 entrante),
+  handlers lisent), `query` (`Query`, la query de la requête, découpée et
+  décodée une seule fois par `admit` ; la vérification de signature, le
+  verrou et l'URL amont lui demandent chacun leur lecture),
+  `verify_signature` (vérification SigV4 entrante),
   `s3_helper` (re-signature sortante), `flavor` (détection S3 / Swift),
   `partial_extractor` (plages d'octets sur le flux déchiffré).
 - `src/crypto/` : format de fichier (en-tête ds + secretstream
@@ -118,7 +121,7 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    octet, moins les paires dont la clé figure dans
    `S3_SIGNATURE_RELATED_KEYS` (signature et sommes de contrôle).
    `unsigned_amz_headers`,
-   `sign_request` (préfixe `x-amz-`), `query_without_s3_signature`.
+   `sign_request` (préfixe `x-amz-`), `Query::without_s3_signature`.
    Tests : `tests/unsigned_amz_headers.rs`, `verify_signature.rs`,
    `s3_helper.rs`.
 4. **L'hôte amont ne dépend jamais de la requête.** L'URL amont est une
