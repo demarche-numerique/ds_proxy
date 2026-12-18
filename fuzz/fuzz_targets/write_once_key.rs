@@ -2,7 +2,7 @@
 
 use actix_web::http::Uri;
 use chrono::NaiveDateTime;
-use ds_proxy::config::HttpConfig;
+use ds_proxy::config::{HttpConfig, WriteOnce};
 use ds_proxy::http::middlewares::normalized_path;
 use ds_proxy::http::utils::admission::admit;
 use ds_proxy::http::utils::flavor::detect_flavor;
@@ -32,8 +32,7 @@ static SWIFT_CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
     local_encryption_directory: PathBuf::new(),
     s3_config: None,
     backend_connection_timeout: Duration::from_secs(1),
-    write_once: true,
-    redis_config: RedisConfig::default(),
+    write_once: WriteOnce::On(RedisConfig::default()),
     bypass_ssl_certificate_check: false,
 });
 

@@ -65,7 +65,7 @@ pub fn admit(
     if admitted.flavor == Flavor::S3
         && !admitted.preflight
         && let Some(s3_config) = &config.s3_config
-        && !s3_config.bypass_signature_check
+        && config.write_once.checks_s3_signature()
     {
         match verify(request, s3_config, now) {
             None => return Err(Refusal::InvalidSignature),
@@ -88,6 +88,7 @@ pub fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WriteOnce;
     use crate::config::tests::default_config;
     use crate::s3_config::S3Config;
     use actix_web::test::TestRequest;
@@ -106,7 +107,6 @@ mod tests {
         config.s3_config = Some(S3Config::new(
             Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
             "eu-west-1".to_string(),
-            false,
             None,
         ));
         config
@@ -138,7 +138,9 @@ mod tests {
     #[test]
     fn an_unchecked_request_is_never_presigned() {
         let mut config = checking_config();
-        config.s3_config.as_mut().unwrap().bypass_signature_check = true;
+        config.write_once = WriteOnce::Off {
+            bypass_s3_signature_check: true,
+        };
 
         let admitted = admit(
             &presigned_put().to_http_request(),

@@ -7,7 +7,7 @@ use actix_web::web::resource;
 use actix_web::{App, HttpResponse, HttpServer, web};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
-use ds_proxy::config::HttpConfig;
+use ds_proxy::config::{HttpConfig, WriteOnce};
 use ds_proxy::http::middlewares::{ensure_write_once, verify_s3_signature};
 use ds_proxy::http::routes;
 use ds_proxy::keyring_utils::load_keyring;
@@ -65,8 +65,7 @@ fn swift_config() -> HttpConfig {
         local_encryption_directory: std::env::temp_dir(),
         s3_config: None,
         backend_connection_timeout: Duration::from_secs(1),
-        write_once: true,
-        redis_config: RedisConfig::default(),
+        write_once: WriteOnce::On(RedisConfig::default()),
         bypass_ssl_certificate_check: false,
     }
 }
@@ -75,7 +74,6 @@ fn s3_credentials() -> S3Config {
     S3Config::new(
         Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
         "eu-west-1".to_string(),
-        false,
         None,
     )
 }

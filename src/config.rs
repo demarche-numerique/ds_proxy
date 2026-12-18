@@ -56,9 +56,29 @@ pub struct HttpConfig {
     pub local_encryption_directory: PathBuf,
     pub s3_config: Option<S3Config>,
     pub backend_connection_timeout: Duration,
-    pub write_once: bool,
-    pub redis_config: RedisConfig,
+    pub write_once: WriteOnce,
     pub bypass_ssl_certificate_check: bool,
+}
+
+/// Whether a temporary URL allows one successful PUT only. That takes
+/// Redis, where the locks are kept, and the S3 signature check, which
+/// enforces the expiry of a presigned URL: the check can only be bypassed
+/// with write-once off.
+#[derive(Debug, Clone)]
+pub enum WriteOnce {
+    On(RedisConfig),
+    Off { bypass_s3_signature_check: bool },
+}
+
+impl WriteOnce {
+    pub fn checks_s3_signature(&self) -> bool {
+        !matches!(
+            self,
+            WriteOnce::Off {
+                bypass_s3_signature_check: true
+            }
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -190,8 +210,6 @@ impl Config {
                 backend_connection_timeout
             );
 
-            let write_once = bool_from(args.flag_write_once, "WRITE_ONCE");
-
             let bypass_ssl_certificate_check = bool_from(
                 args.flag_bypass_ssl_certificate_check,
                 "BYPASS_SSL_CERTIFICATE_CHECK",
@@ -206,25 +224,11 @@ impl Config {
                 &args.flag_s3_secret_key,
                 &args.flag_s3_region,
             ) {
-                (Some(s3_access_key), Some(s3_secret_key), Some(region)) => {
-                    let bypass_signature_check = bool_from(
-                        args.flag_bypass_s3_signature_check,
-                        "BYPASS_S3_SIGNATURE_CHECK",
-                    );
-
-                    Some(S3Config::new(
-                        Credentials::new(
-                            s3_access_key,
-                            s3_secret_key,
-                            None,
-                            None,
-                            "cli-credentials",
-                        ),
-                        region.to_string(),
-                        bypass_signature_check,
-                        s3_connect_base_url,
-                    ))
-                }
+                (Some(s3_access_key), Some(s3_secret_key), Some(region)) => Some(S3Config::new(
+                    Credentials::new(s3_access_key, s3_secret_key, None, None, "cli-credentials"),
+                    region.to_string(),
+                    s3_connect_base_url,
+                )),
                 (None, None, None) => {
                     if s3_connect_base_url.is_some() {
                         log::warn!("s3_connect_url is set but no S3 credentials: ignoring it");
@@ -237,17 +241,26 @@ impl Config {
                 ),
             };
 
-            if write_once
-                && s3_config
-                    .as_ref()
-                    .is_some_and(|s3_config| s3_config.bypass_signature_check)
-            {
-                panic!(
+            // The bypass only means something with S3 credentials.
+            let bypass_s3_signature_check = s3_config.is_some()
+                && bool_from(
+                    args.flag_bypass_s3_signature_check,
+                    "BYPASS_S3_SIGNATURE_CHECK",
+                );
+            let write_once = match (
+                bool_from(args.flag_write_once, "WRITE_ONCE"),
+                bypass_s3_signature_check,
+            ) {
+                (true, true) => panic!(
                     "--write-once cannot be combined with --bypass-s3-signature-check: \
                      without the check, the proxy does not enforce the expiry of an S3 \
                      presigned URL, so no lock can outlast it"
-                );
-            }
+                ),
+                (true, false) => WriteOnce::On(RedisConfig::create_redis_config(args)),
+                (false, bypass_s3_signature_check) => WriteOnce::Off {
+                    bypass_s3_signature_check,
+                },
+            };
 
             // Dual mode requires an explicit Swift upstream *and* the ability to
             // sign S3 traffic. An explicit Swift upstream without credentials
@@ -295,7 +308,6 @@ impl Config {
                 s3_config,
                 backend_connection_timeout,
                 write_once,
-                redis_config: RedisConfig::create_redis_config(args),
                 bypass_ssl_certificate_check,
             })
         }
@@ -421,8 +433,9 @@ pub(crate) mod tests {
             local_encryption_directory: PathBuf::from(DEFAULT_LOCAL_ENCRYPTION_DIRECTORY),
             s3_config: None,
             backend_connection_timeout: Duration::from_secs(1),
-            write_once: false,
-            redis_config: RedisConfig::default(),
+            write_once: WriteOnce::Off {
+                bypass_s3_signature_check: false,
+            },
             bypass_ssl_certificate_check: true,
         }
     }

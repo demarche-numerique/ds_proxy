@@ -22,7 +22,6 @@ pub fn s3_config(secret_key: &str) -> S3Config {
     S3Config::new(
         Credentials::new("an_access_key", secret_key, None, None, "fuzz"),
         "eu-west-1".to_string(),
-        false,
         None,
     )
 }

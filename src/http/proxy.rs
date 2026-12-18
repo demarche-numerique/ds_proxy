@@ -1,4 +1,4 @@
-use super::super::config::HttpConfig;
+use super::super::config::{HttpConfig, WriteOnce};
 use super::handlers::*;
 use super::middlewares::*;
 use crate::redis_utils::configure_redis_pool;
@@ -22,10 +22,9 @@ const SOCKET_MODE: u32 = 0o660;
 pub async fn main(config: HttpConfig) -> std::io::Result<()> {
     let address = config.address;
     let socket_path = config.socket_path.clone();
-    let redis_pool = if config.write_once {
-        Some(configure_redis_pool(config.redis_config.clone()).await)
-    } else {
-        None
+    let redis_pool = match &config.write_once {
+        WriteOnce::On(redis_config) => Some(configure_redis_pool(redis_config.clone()).await),
+        WriteOnce::Off { .. } => None,
     };
 
     let mut server = HttpServer::new(move || {
@@ -60,8 +59,17 @@ pub async fn main(config: HttpConfig) -> std::io::Result<()> {
     server.run().await
 }
 
+/// Writes are guarded by the write-once lock when write-once is on, and
+/// that takes the Redis pool `main` opens for it.
 pub fn routes(config: HttpConfig, redis_pool: Option<Pool>) -> impl FnOnce(&mut ServiceConfig) {
     move |app| {
+        let write_once = match (&config.write_once, redis_pool) {
+            (WriteOnce::On(_), Some(pool)) => Some(WriteOnceService::new(pool)),
+            (WriteOnce::Off { .. }, None) => None,
+            (WriteOnce::On(_), None) => panic!("write-once needs a Redis pool"),
+            (WriteOnce::Off { .. }, Some(_)) => panic!("a Redis pool without write-once"),
+        };
+
         let mut awc_connector = awc::Connector::new().timeout(config.backend_connection_timeout); // max time to connect to remote host including dns name resolution
         if config.bypass_ssl_certificate_check {
             let mut ssl_builder = SslConnector::builder(SslMethod::tls()).unwrap();
@@ -86,7 +94,7 @@ pub fn routes(config: HttpConfig, redis_pool: Option<Pool>) -> impl FnOnce(&mut 
 
             let upstream_put = resource("{name}*").guard(Put()).to(forward);
 
-            let scope = if config.write_once {
+            let scope = if write_once.is_some() {
                 scope.service(upstream_put.wrap(from_fn(ensure_write_once)))
             } else {
                 scope.service(upstream_put)
@@ -101,8 +109,8 @@ pub fn routes(config: HttpConfig, redis_pool: Option<Pool>) -> impl FnOnce(&mut 
                 .service(resource("encrypt/{name}").guard(Get()).to(fetch_file)),
         );
 
-        if config.write_once {
-            app.app_data(Data::new(WriteOnceService::new(redis_pool.unwrap())));
+        if let Some(write_once) = write_once {
+            app.app_data(Data::new(write_once));
         }
 
         app.app_data(Data::new(config));

@@ -124,7 +124,6 @@ mod tests {
         S3Config::new(
             Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
             "eu-west-1".to_string(),
-            true,
             None,
         )
     }

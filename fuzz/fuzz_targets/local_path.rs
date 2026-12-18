@@ -1,9 +1,8 @@
 #![no_main]
 
 use actix_web::test::TestRequest;
-use ds_proxy::config::HttpConfig;
+use ds_proxy::config::{HttpConfig, WriteOnce};
 use ds_proxy::keyring::Keyring;
-use ds_proxy::redis_config::RedisConfig;
 use libfuzzer_sys::fuzz_target;
 use libsodium_rs::crypto_secretstream::Key;
 use std::collections::HashMap;
@@ -24,8 +23,9 @@ static CONFIG: LazyLock<HttpConfig> = LazyLock::new(|| HttpConfig {
     local_encryption_directory: PathBuf::from(DIRECTORY),
     s3_config: None,
     backend_connection_timeout: Duration::from_secs(1),
-    write_once: false,
-    redis_config: RedisConfig::default(),
+    write_once: WriteOnce::Off {
+        bypass_s3_signature_check: false,
+    },
     bypass_ssl_certificate_check: false,
 });
 

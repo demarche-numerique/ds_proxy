@@ -37,7 +37,8 @@ travailler sur le code sans casser ses garanties.
   refuse de démarrer avec `--write-once` et `--bypass-s3-signature-check`
   ensemble : sans vérification de signature, il ne fait pas respecter
   l'expiration d'une URL présignée S3, et aucun verrou ne peut lui
-  survivre. Test : `tests/write_once_needs_the_signature_check.rs`.
+  survivre. La configuration ne sait pas représenter les deux ensemble
+  (`WriteOnce`). Test : `tests/write_once_needs_the_signature_check.rs`.
 - L'application backend parle au proxy sur un réseau privé (socket Unix ou
   adresse interne). Elle seule utilise `/local`.
 - Les navigateurs des usagers atteignent `/upstream` à travers un reverse

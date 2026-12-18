@@ -7,12 +7,11 @@ use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::{Method, StatusCode, header};
 use actix_web::{App, Error, test};
 use aws_credential_types::Credentials;
-use ds_proxy::config::{DEFAULT_CHUNK_SIZE, HttpConfig};
+use ds_proxy::config::{DEFAULT_CHUNK_SIZE, HttpConfig, WriteOnce};
 use ds_proxy::crypto::header::PREFIX;
 use ds_proxy::crypto::{decode, encode, encrypted_content_length, read_ds_header};
 use ds_proxy::http::routes;
 use ds_proxy::keyring::Keyring;
-use ds_proxy::redis_config::RedisConfig;
 use ds_proxy::s3_config::S3Config;
 use ds_proxy_fuzz::upstream::{Answer, Received, Upstream};
 use ds_proxy_fuzz::{is_token, parse, pieces};
@@ -330,14 +329,11 @@ fn config(mode: Mode) -> HttpConfig {
     let base = |flavor: &str| {
         Some(Url::parse(&format!("http://127.0.0.1:{}/{}/", UPSTREAM.port, flavor)).unwrap())
     };
-    let s3_config = |bypass_signature_check| {
-        Some(S3Config::new(
-            Credentials::new("fuzz_proxy_key", "fuzz_proxy_secret", None, None, "fuzz"),
-            "eu-west-1".to_string(),
-            bypass_signature_check,
-            None,
-        ))
-    };
+    let s3_config = Some(S3Config::new(
+        Credentials::new("fuzz_proxy_key", "fuzz_proxy_secret", None, None, "fuzz"),
+        "eu-west-1".to_string(),
+        None,
+    ));
 
     HttpConfig {
         s3_upstream_base_url: if mode == Mode::Swift {
@@ -355,14 +351,15 @@ fn config(mode: Mode) -> HttpConfig {
         address: None,
         socket_path: None,
         local_encryption_directory: PathBuf::from("/ds-proxy-fuzz-no-such-directory"),
-        s3_config: match mode {
-            Mode::Verifying => s3_config(false),
-            Mode::Bypassing => s3_config(true),
-            Mode::Swift => None,
+        s3_config: if mode == Mode::Swift {
+            None
+        } else {
+            s3_config
         },
         backend_connection_timeout: Duration::from_secs(1),
-        write_once: false,
-        redis_config: RedisConfig::default(),
+        write_once: WriteOnce::Off {
+            bypass_s3_signature_check: mode == Mode::Bypassing,
+        },
         bypass_ssl_certificate_check: false,
     }
 }
