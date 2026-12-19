@@ -187,7 +187,9 @@ modification qui en affaiblit un doit être discutée avant d'être écrite.
    voit jamais. Seule une réponse 2xx de l'amont consomme le verrou.
    Un client qui coupe avant la réponse le relâche s'il n'avait pas fini
    d'envoyer son corps, et le laisse consommé sinon : l'amont a pu stocker
-   l'objet. `ensure_write_once`, `HeldLock`, `normalized_path`,
+   l'objet. Quand Redis ne répond pas, le PUT passe sans verrou, avec une
+   erreur au journal : le write-once est suspendu tant que la panne dure.
+   `ensure_write_once`, `HeldLock`, `normalized_path`,
    `lock_duration`.
    Tests : `tests/ensure_write_once.rs` (dont un passage par `routes`, les
    deux middlewares dans leur ordre réel), `presigned.rs`, `admission.rs` et
