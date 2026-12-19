@@ -6,7 +6,7 @@ use crate::config::HttpConfig;
 use crate::http::utils::flavor::{Flavor, Routed, route};
 use crate::http::utils::presigned::TempUrl;
 use crate::http::utils::query::Query;
-use crate::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
+use crate::http::utils::verify_signature::{Rejection, Verified, verify};
 use crate::s3_config::S3Config;
 use crate::upstream_url::UpstreamUrl;
 
@@ -81,6 +81,15 @@ pub enum Refusal {
     UnsignedHeaders(Vec<String>),
 }
 
+impl From<Rejection> for Refusal {
+    fn from(rejection: Rejection) -> Self {
+        match rejection {
+            Rejection::InvalidSignature => Refusal::InvalidSignature,
+            Rejection::UnsignedHeaders(names) => Refusal::UnsignedHeaders(names),
+        }
+    }
+}
+
 pub fn admit(
     request: &HttpRequest,
     config: &HttpConfig,
@@ -104,19 +113,7 @@ pub fn admit(
             } else if !config.write_once.checks_s3_signature() {
                 S3Signature::Unchecked
             } else {
-                let verified =
-                    verify(request, &query, &s3.config, now).ok_or(Refusal::InvalidSignature)?;
-
-                // The signature only vouches for the headers the client
-                // signed. Every other x-amz- header would be re-signed by
-                // the proxy with its own credentials, so refuse them like
-                // S3 does.
-                let unsigned = unsigned_amz_headers(request, &query);
-                if !unsigned.is_empty() {
-                    return Err(Refusal::UnsignedHeaders(unsigned));
-                }
-
-                S3Signature::Checked(verified)
+                S3Signature::Checked(verify(request, &query, &s3.config, now)?)
             };
 
             Ok(Admitted {

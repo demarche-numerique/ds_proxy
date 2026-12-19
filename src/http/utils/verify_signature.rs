@@ -26,11 +26,35 @@ pub fn is_signature_valid_with_date(
     now: DateTime<Utc>,
 ) -> bool {
     Query::read(request.uri().query())
-        .is_ok_and(|query| verify(request, &query, s3_config, now).is_some())
+        .is_ok_and(|query| verify(request, &query, s3_config, now).is_ok())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejection {
+    InvalidSignature,
+    /// The `x-amz-*` headers the client sent without signing them.
+    UnsignedHeaders(Vec<String>),
 }
 
 /// `query` is the query of `request`, as `admit` read it.
 pub fn verify(
+    request: &HttpRequest,
+    query: &Query,
+    s3_config: &S3Config,
+    now: DateTime<Utc>,
+) -> Result<Verified, Rejection> {
+    let verified =
+        valid_signature(request, query, s3_config, now).ok_or(Rejection::InvalidSignature)?;
+
+    let unsigned = unsigned_amz_headers(request, query);
+    if !unsigned.is_empty() {
+        return Err(Rejection::UnsignedHeaders(unsigned));
+    }
+
+    Ok(verified)
+}
+
+fn valid_signature(
     request: &HttpRequest,
     query: &Query,
     s3_config: &S3Config,
@@ -284,7 +308,7 @@ fn header_params(request: &HttpRequest) -> HashMap<String, String> {
 /// `x-amz-*` header with its own credentials, so an unsigned one would
 /// otherwise be laundered into a trusted one (e.g. `x-amz-copy-source`).
 /// `x-amz-content-sha256` is tolerated unsigned, as S3 does.
-pub fn unsigned_amz_headers(request: &HttpRequest, query: &Query) -> Vec<String> {
+fn unsigned_amz_headers(request: &HttpRequest, query: &Query) -> Vec<String> {
     let signed = Credential::read(request, query)
         .and_then(|credential| credential.signed_header_names())
         .unwrap_or_default();
@@ -328,7 +352,7 @@ mod tests {
     }
 
     fn verified(request: &HttpRequest, now: &str) -> Option<Verified> {
-        verify(
+        valid_signature(
             request,
             &Query::read(request.uri().query()).unwrap(),
             &config(),
@@ -661,10 +685,17 @@ mod tests {
             .insert_header(("content-type", "text/plain"))
             .to_http_request();
 
-        let now = to_utc_datetime("20251118T135750Z");
-        assert!(is_signature_valid_with_date(&request, &config(), now));
-
-        assert_eq!(unsigned(&request), vec!["x-amz-copy-source".to_string()]);
+        assert_eq!(
+            verify(
+                &request,
+                &Query::read(None).unwrap(),
+                &config(),
+                to_utc_datetime("20251118T135750Z")
+            ),
+            Err(Rejection::UnsignedHeaders(vec![
+                "x-amz-copy-source".to_string()
+            ]))
+        );
     }
 
     #[test]

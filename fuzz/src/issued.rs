@@ -4,7 +4,7 @@ use actix_web::HttpRequest;
 use actix_web::http::Uri;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use ds_proxy::http::middlewares::normalized_path;
-use ds_proxy::http::utils::verify_signature::{Verified, unsigned_amz_headers, verify};
+use ds_proxy::http::utils::verify_signature::{Verified, verify};
 use ds_proxy::upstream_url::UpstreamUrl;
 use std::time::Duration;
 use url::Url;
@@ -45,10 +45,8 @@ pub fn presign(method: &str, path: &str) -> Option<String> {
 }
 
 pub fn accepted(request: &HttpRequest) -> bool {
-    query(request).is_some_and(|query| {
-        verify(request, &query, &s3_config("a_secret_key"), now()).is_some()
-            && unsigned_amz_headers(request, &query).is_empty()
-    })
+    query(request)
+        .is_some_and(|query| verify(request, &query, &s3_config("a_secret_key"), now()).is_ok())
 }
 
 // Whatever the proxy accepts on the strength of an issued URL is the
@@ -70,7 +68,7 @@ pub fn assert_same_operation(accepted_request: &HttpRequest, issued: &HttpReques
             &s3_config("a_secret_key"),
             now()
         ),
-        Some(Verified::Presigned { .. })
+        Ok(Verified::Presigned { .. })
     ));
 }
 
