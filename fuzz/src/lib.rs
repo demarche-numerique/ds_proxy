@@ -5,6 +5,7 @@ use actix_web::test::TestRequest;
 use actix_web::web::Bytes;
 use aws_credential_types::Credentials;
 use chrono::{DateTime, NaiveDateTime, Utc};
+use ds_proxy::http::utils::query::Query;
 use ds_proxy::s3_config::S3Config;
 use futures::stream::{self, Stream};
 use std::convert::Infallible;
@@ -22,7 +23,6 @@ pub fn s3_config(secret_key: &str) -> S3Config {
     S3Config::new(
         Credentials::new("an_access_key", secret_key, None, None, "fuzz"),
         "eu-west-1".to_string(),
-        false,
         None,
     )
 }
@@ -79,6 +79,11 @@ pub fn request(data: &[u8]) -> Option<HttpRequest> {
     }
 
     Some(parsed.request.to_http_request())
+}
+
+// None for a query the proxy refuses to read.
+pub fn query(request: &HttpRequest) -> Option<Query> {
+    Query::read(request.uri().query()).ok()
 }
 
 // What httparse lets through in a header name: HeaderName alone is laxer

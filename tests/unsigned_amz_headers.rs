@@ -25,7 +25,6 @@ fn presign_with_headers(method: &str, url: &str, headers: &[(&str, &str)]) -> St
     let s3_config = S3Config::new(
         Credentials::new("key", "secret", None, None, "test"),
         "region".to_string(),
-        false,
         None,
     );
 

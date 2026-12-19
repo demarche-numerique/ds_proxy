@@ -226,6 +226,8 @@ Pour activer cette fonctionnalité, vous devez disposer d'une instance Redis acc
 --write-once --redis_url=redis://127.0.0.1
 ```
 
+`--write-once` ne se combine pas avec `--bypass-s3-signature-check` : le proxy refuse de démarrer. Sans vérification de signature, il ne fait pas respecter l'expiration d'une URL présignée S3, et aucun verrou ne peut donc lui survivre.
+
 **Important**
 
 La librairie utilisée pour gérer le pool Redis est `deadpool-redis`. Par défaut, cette librairie [n'applique pas de timeout](https://docs.rs/deadpool-redis/latest/deadpool_redis/struct.PoolConfig.html#fields), ce qui peut poser problème si Redis devient indisponible. Pour éviter de bloquer le système, vous pouvez configurer les options de timeout suivantes :

@@ -8,4 +8,5 @@ pub mod keyring_utils;
 pub mod redis_config;
 pub mod redis_utils;
 pub mod s3_config;
+pub mod upstream_url;
 pub mod write_once_service;

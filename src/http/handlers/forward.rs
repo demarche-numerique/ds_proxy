@@ -1,5 +1,5 @@
 use crate::config::DEFAULT_CHUNK_SIZE;
-use crate::http::utils::flavor::{Flavor, route};
+use crate::http::utils::flavor::Flavor;
 
 use super::*;
 use futures::StreamExt;
@@ -33,19 +33,20 @@ static FORWARD_RESPONSE_HEADERS_TO_REMOVE: [header::HeaderName; 1] = [
 
 pub async fn forward(
     req: HttpRequest,
+    admitted: web::ReqData<Admitted>,
     payload: web::Payload,
     client: web::Data<Client>,
     config: web::Data<HttpConfig>,
 ) -> Result<HttpResponse, Error> {
-    let (flavor, put_url) = route(&config, &req);
+    let put_url = admitted.upstream();
 
     let mut forwarded_req = client
-        .request_from(put_url.clone(), req.head())
+        .request_from(put_url.as_received(), req.head())
         .force_close()
         .timeout(UPLOAD_TIMEOUT);
 
     if let Some(length) = content_length(req.headers())
-        && flavor == Flavor::S3
+        && admitted.flavor() == Flavor::S3
     {
         log::info!(
             "Adding x-amz-meta-original-content-length header with length {}",
@@ -88,7 +89,7 @@ pub async fn forward(
         actix_web::error::ErrorPayloadTooLarge("content length too large to encrypt")
     })?;
 
-    let mut res = sign_for_upstream(&config, flavor, forwarded_req)
+    let mut res = sign_for_upstream(&admitted, forwarded_req)?
         .send_body(encrypted_body)
         .await
         .map_err(|e| upstream_error(&req, e))?;

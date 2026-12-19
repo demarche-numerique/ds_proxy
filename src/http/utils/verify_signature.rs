@@ -1,20 +1,23 @@
 use actix_web::HttpRequest;
-use actix_web::http::Uri;
 use aws_sigv4::http_request::SignableBody;
 use aws_sigv4::http_request::SignableRequest;
+use aws_sigv4::http_request::SigningInstructions;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashMap;
 use std::time::Duration;
-use url::form_urlencoded;
 
-use crate::http::utils::s3_helper::path_and_query_without_s3_signature;
+use crate::http::utils::query::Query;
 use crate::s3_config::S3Config;
 
 /// Clock skew tolerated around a signature's validity window, on both ends.
 pub const SIGNATURE_GRACE: Duration = Duration::from_mins(15);
 
-pub fn is_signature_valid(request: &HttpRequest, s3_config: &S3Config) -> bool {
-    is_signature_valid_with_date(request, s3_config, Utc::now())
+/// What a signature that validated was: the application's own, in its
+/// headers, or a presigned URL, with the time it stops being accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verified {
+    Header,
+    Presigned { until: DateTime<Utc> },
 }
 
 pub fn is_signature_valid_with_date(
@@ -22,42 +25,89 @@ pub fn is_signature_valid_with_date(
     s3_config: &S3Config,
     now: DateTime<Utc>,
 ) -> bool {
+    Query::read(request.uri().query())
+        .is_ok_and(|query| verify(request, &query, s3_config, now).is_ok())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejection {
+    InvalidSignature,
+    /// The `x-amz-*` headers the client sent without signing them.
+    UnsignedHeaders(Vec<String>),
+}
+
+/// `query` is the query of `request`, as `admit` read it.
+pub fn verify(
+    request: &HttpRequest,
+    query: &Query,
+    s3_config: &S3Config,
+    now: DateTime<Utc>,
+) -> Result<Verified, Rejection> {
+    let verified =
+        valid_signature(request, query, s3_config, now).ok_or(Rejection::InvalidSignature)?;
+
+    let unsigned = unsigned_amz_headers(request, query);
+    if !unsigned.is_empty() {
+        return Err(Rejection::UnsignedHeaders(unsigned));
+    }
+
+    Ok(verified)
+}
+
+fn valid_signature(
+    request: &HttpRequest,
+    query: &Query,
+    s3_config: &S3Config,
+    now: DateTime<Utc>,
+) -> Option<Verified> {
     log::info!(
         "Verifying signature for {} {}",
         request.method(),
         request.path()
     );
 
-    let all_params = extract_query_and_header_params(request);
-
-    let provided_signature = match extract_signature(&all_params) {
-        Some(sig) => sig,
-        None => {
-            log::warn!("No signature found in request");
-            return false;
-        }
+    let Some(credential) = Credential::read(request, query) else {
+        log::warn!("Presigned URL parameters on a request that is not one");
+        return None;
     };
-    let expires_in = extract_expires_in(&all_params);
+    let headers = header_params(request);
+
+    let Some(provided_signature) = credential.signature() else {
+        log::warn!("No signature found in request");
+        return None;
+    };
     let (Some(s3_date), Some(signed_pairs)) = (
-        extract_s3_date(&all_params),
-        extract_signed_pairs(&all_params),
+        credential.date(),
+        extract_signed_pairs(&credential, &headers),
     ) else {
         log::warn!("Missing or unreadable x-amz-date or SignedHeaders");
-        return false;
+        return None;
+    };
+
+    let expires_in = credential.expires_in();
+    let verified = match (&credential, expires_in) {
+        (Credential::Header(_), _) => Verified::Header,
+        (Credential::Presigned(_), Some(expires_in)) => Verified::Presigned {
+            until: expires_at(s3_date, expires_in)?,
+        },
+        (Credential::Presigned(_), None) => {
+            log::warn!("Missing or unreadable x-amz-expires on a presigned URL");
+            return None;
+        }
     };
 
     if !s3_date_is_valid(now, s3_date, expires_in) {
         log::warn!("S3 date is invalid or too far in the past/future");
-        return false;
+        return None;
     }
 
-    let body = if let Some(sha) = all_params.get("x-amz-content-sha256") {
+    let body = if let Some(sha) = headers.get("x-amz-content-sha256") {
         SignableBody::Precomputed(sha.to_string())
     } else {
         SignableBody::UnsignedPayload
     };
 
-    let url_without_signature = url_without_signature(request.uri());
+    let url_without_signature = url_without_signature(request.uri().path(), query);
 
     log::debug!("method: {}", request.method());
     log::debug!("URL without_signature: {}", url_without_signature);
@@ -72,16 +122,25 @@ pub fn is_signature_valid_with_date(
     )
     .and_then(|signable| s3_config.sign(s3_date.into(), signable, expires_in));
 
-    let Ok((_, expected_signature)) = expected else {
+    let Ok((instructions, expected_signature)) = expected else {
         log::warn!("Request cannot be canonicalised");
-        return false;
+        return None;
     };
+
+    let mut listed = credential.signed_header_names()?;
+    listed.sort();
+    if covered_header_names(&instructions) != Some(listed) {
+        log::warn!("SignedHeaders lists headers the signature does not cover");
+        return None;
+    }
 
     log::debug!("Expected signature: {}", expected_signature);
     log::debug!("Provided signature: {}", provided_signature);
 
-    expected_signature.len() == provided_signature.len()
-        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes())
+    let matches = expected_signature.len() == provided_signature.len()
+        && openssl::memcmp::eq(expected_signature.as_bytes(), provided_signature.as_bytes());
+
+    matches.then_some(verified)
 }
 
 /// What the client signed: the request line as received, without the
@@ -89,11 +148,11 @@ pub fn is_signature_valid_with_date(
 /// scheme and host come from request headers, unchecked. The authority is a
 /// placeholder: aws-sigv4 reads it only when it is handed no signed Host
 /// header, and no header the client sent may then stand in for it.
-fn url_without_signature(uri: &Uri) -> String {
-    format!(
-        "http://ds-proxy{}",
-        path_and_query_without_s3_signature(uri)
-    )
+fn url_without_signature(path: &str, query: &Query) -> String {
+    match query.without_s3_signature() {
+        Some(kept) => format!("http://ds-proxy{}?{}", path, kept),
+        None => format!("http://ds-proxy{}", path),
+    }
 }
 
 fn s3_date_is_valid(
@@ -101,10 +160,7 @@ fn s3_date_is_valid(
     s3_date: DateTime<Utc>,
     expires_in: Option<Duration>,
 ) -> bool {
-    let Some(expires_at) = chrono::TimeDelta::from_std(expires_in.unwrap_or_default())
-        .ok()
-        .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
-    else {
+    let Some(expires_at) = expires_at(s3_date, expires_in.unwrap_or_default()) else {
         return false;
     };
 
@@ -119,44 +175,130 @@ fn s3_date_is_valid(
     true
 }
 
-fn extract_s3_date(all_params: &HashMap<String, String>) -> Option<DateTime<Utc>> {
-    let amz_date = all_params.get("x-amz-date")?;
-    //  it must be in the ISO 8601 basic YYYYMMDD'T'HHMMSS'Z' format. Z stands for UTC time.
-    let naive = NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ").ok()?;
-    Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
+fn expires_at(s3_date: DateTime<Utc>, expires_in: Duration) -> Option<DateTime<Utc>> {
+    chrono::TimeDelta::from_std(expires_in)
+        .ok()
+        .and_then(|expires_in| s3_date.checked_add_signed(expires_in))
 }
 
-fn extract_expires_in(all_params: &HashMap<String, String>) -> Option<Duration> {
-    all_params
-        .get("x-amz-expires")
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
+/// The other parameters a presigned URL carries in its query.
+const PRESIGNED_QUERY_KEYS: [&str; 5] = [
+    "x-amz-algorithm",
+    "x-amz-credential",
+    "x-amz-date",
+    "x-amz-expires",
+    "x-amz-signedheaders",
+];
+
+/// The parameters of a request's signature, read where SigV4 puts them: in
+/// the query for a presigned URL, in the headers otherwise. Never both: a
+/// parameter found in the other place is not read.
+enum Credential<'a> {
+    Presigned(&'a Query),
+    Header(HashMap<String, String>),
 }
 
-fn extract_query_and_header_params(request: &HttpRequest) -> HashMap<String, String> {
-    let query = request.uri().query().unwrap_or_default();
-    let mut params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.to_lowercase(), v.to_string()))
-        .collect();
-
-    // A header sent several times enters the canonical request as its values
-    // joined by a comma, the way S3 (and aws-sigv4) canonicalise it. Keeping
-    // only one occurrence would let a client sign one value and have the
-    // proxy forward another: awc keeps the first, the map kept the last.
-    for name in request.headers().keys() {
-        let values: Vec<&str> = request
-            .headers()
-            .get_all(name)
-            .map(|v| v.to_str().unwrap_or(""))
-            .collect();
-        params.insert(name.as_str().to_lowercase(), values.join(","));
+impl<'a> Credential<'a> {
+    /// None for a request that carries the parameters of a presigned URL
+    /// without its signature: no client signs that.
+    fn read(request: &HttpRequest, query: &'a Query) -> Option<Self> {
+        if query.s3_param("x-amz-signature").is_some() {
+            Some(Credential::Presigned(query))
+        } else if PRESIGNED_QUERY_KEYS
+            .iter()
+            .any(|key| query.s3_param(key).is_some())
+        {
+            None
+        } else {
+            Some(Credential::Header(header_params(request)))
+        }
     }
 
-    params
+    fn signature(&self) -> Option<String> {
+        match self {
+            Credential::Presigned(query) => query.s3_param("x-amz-signature").map(str::to_string),
+            Credential::Header(headers) => headers
+                .get("authorization")?
+                .split(',')
+                .map(|part| part.trim())
+                .find(|part| part.starts_with("Signature="))
+                .map(|sig| sig.trim_start_matches("Signature=").to_string()),
+        }
+    }
+
+    fn date(&self) -> Option<DateTime<Utc>> {
+        let amz_date = match self {
+            Credential::Presigned(query) => query.s3_param("x-amz-date")?,
+            Credential::Header(headers) => headers.get("x-amz-date")?,
+        };
+        //  it must be in the ISO 8601 basic YYYYMMDD'T'HHMMSS'Z' format. Z stands for UTC time.
+        let naive = NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ").ok()?;
+        Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
+    }
+
+    /// Only a presigned URL has an expiry.
+    fn expires_in(&self) -> Option<Duration> {
+        match self {
+            Credential::Presigned(query) => query
+                .s3_param("x-amz-expires")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(Duration::from_secs),
+            Credential::Header(_) => None,
+        }
+    }
+
+    fn signed_header_names(&self) -> Option<Vec<String>> {
+        let header_list = match self {
+            Credential::Presigned(query) => query.s3_param("x-amz-signedheaders")?,
+            Credential::Header(headers) => signed_headers_of(headers.get("authorization")?)?,
+        };
+
+        Some(header_list.split(';').map(|h| h.to_lowercase()).collect())
+    }
 }
 
-fn presigned_url(all_params: &HashMap<String, String>) -> bool {
-    all_params.contains_key("x-amz-signature")
+fn signed_headers_of(authorization: &str) -> Option<&str> {
+    authorization
+        .split(',')
+        .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
+}
+
+/// The headers the expected signature covers, sorted. aws-sigv4 is a
+/// signer: it leaves some headers out whatever it is handed, and adds
+/// others. A request is only accepted when its own list says the same.
+fn covered_header_names(instructions: &SigningInstructions) -> Option<Vec<String>> {
+    let presigned = instructions
+        .params()
+        .iter()
+        .find(|(name, _)| *name == "X-Amz-SignedHeaders")
+        .map(|(_, list)| list.as_ref());
+    let list = presigned.or_else(|| {
+        instructions
+            .headers()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, authorization)| signed_headers_of(authorization))
+    })?;
+
+    Some(list.split(';').map(str::to_string).collect())
+}
+
+// A header sent several times enters the canonical request as its values
+// joined by a comma, the way S3 (and aws-sigv4) canonicalise it. Keeping
+// only one occurrence would let a client sign one value and have the
+// proxy forward another: awc keeps the first, the map kept the last.
+fn header_params(request: &HttpRequest) -> HashMap<String, String> {
+    request
+        .headers()
+        .keys()
+        .map(|name| {
+            let values: Vec<&str> = request
+                .headers()
+                .get_all(name)
+                .map(|v| v.to_str().unwrap_or(""))
+                .collect();
+            (name.as_str().to_lowercase(), values.join(","))
+        })
+        .collect()
 }
 
 /// The `x-amz-*` request headers the client left out of `SignedHeaders`.
@@ -166,9 +308,10 @@ fn presigned_url(all_params: &HashMap<String, String>) -> bool {
 /// `x-amz-*` header with its own credentials, so an unsigned one would
 /// otherwise be laundered into a trusted one (e.g. `x-amz-copy-source`).
 /// `x-amz-content-sha256` is tolerated unsigned, as S3 does.
-pub fn unsigned_amz_headers(request: &HttpRequest) -> Vec<String> {
-    let all_params = extract_query_and_header_params(request);
-    let signed = signed_header_names(&all_params).unwrap_or_default();
+fn unsigned_amz_headers(request: &HttpRequest, query: &Query) -> Vec<String> {
+    let signed = Credential::read(request, query)
+        .and_then(|credential| credential.signed_header_names())
+        .unwrap_or_default();
 
     request
         .headers()
@@ -180,42 +323,17 @@ pub fn unsigned_amz_headers(request: &HttpRequest) -> Vec<String> {
         .collect()
 }
 
-fn signed_header_names(all_params: &HashMap<String, String>) -> Option<Vec<String>> {
-    let header_list = if presigned_url(all_params) {
-        all_params.get("x-amz-signedheaders")?.as_str()
-    } else {
-        all_params
-            .get("authorization")?
-            .split(',')
-            .find(|part| part.trim().starts_with("SignedHeaders="))?
-            .trim()
-            .trim_start_matches("SignedHeaders=")
-    };
-
-    Some(header_list.split(';').map(|h| h.to_lowercase()).collect())
-}
-
-fn extract_signed_pairs(all_params: &HashMap<String, String>) -> Option<Vec<(String, String)>> {
-    let pairs = signed_header_names(all_params)?
+fn extract_signed_pairs(
+    credential: &Credential,
+    headers: &HashMap<String, String>,
+) -> Option<Vec<(String, String)>> {
+    let pairs = credential
+        .signed_header_names()?
         .into_iter()
-        .filter_map(|h| all_params.get(&h).map(|v| (h, v.clone())))
+        .filter_map(|h| headers.get(&h).map(|v| (h, v.clone())))
         .collect();
 
     Some(pairs)
-}
-
-fn extract_signature(s3_params: &HashMap<String, String>) -> Option<String> {
-    if presigned_url(s3_params) {
-        s3_params.get("x-amz-signature").map(|s| s.to_string())
-    } else {
-        let authorization = s3_params.get("authorization")?;
-
-        authorization
-            .split(',')
-            .map(|part| part.trim())
-            .find(|part| part.starts_with("Signature="))
-            .map(|sig| sig.trim_start_matches("Signature=").to_string())
-    }
 }
 
 #[cfg(test)]
@@ -227,6 +345,19 @@ mod tests {
     fn to_utc_datetime(s: &str) -> DateTime<Utc> {
         let naive = NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ").unwrap();
         DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+    }
+
+    fn unsigned(request: &HttpRequest) -> Vec<String> {
+        unsigned_amz_headers(request, &Query::read(request.uri().query()).unwrap())
+    }
+
+    fn verified(request: &HttpRequest, now: &str) -> Option<Verified> {
+        valid_signature(
+            request,
+            &Query::read(request.uri().query()).unwrap(),
+            &config(),
+            to_utc_datetime(now),
+        )
     }
 
     #[test]
@@ -254,7 +385,6 @@ mod tests {
         S3Config::new(
             Credentials::new("an_access_key", "a_secret_key", None, None, "test"),
             "eu-west-1".to_string(),
-            true,
             None,
         )
     }
@@ -364,10 +494,10 @@ mod tests {
 
     // presigned_put with the parameters of its signature sent as headers:
     // the query no longer shows a presigned URL, which the write-once guard
-    // relies on. The signature still computes, the unsigned headers do not
-    // pass.
+    // relies on. SigV4 only puts them in the query: they are not read
+    // anywhere else.
     #[test]
-    fn presigned_parameters_moved_to_headers_are_reported_unsigned() {
+    fn presigned_parameters_are_only_read_from_the_query() {
         let request = TestRequest::put()
             .uri("/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt")
             .insert_header(("host", "localhost:4444"))
@@ -388,8 +518,96 @@ mod tests {
 
         let now = to_utc_datetime("20251113T155445Z");
 
-        assert!(is_signature_valid_with_date(&request, &config(), now));
-        assert!(!unsigned_amz_headers(&request).is_empty());
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
+        assert!(!unsigned(&request).is_empty());
+    }
+
+    // presigned_put with its signature sent in an Authorization header and
+    // the rest of its query kept: neither a presigned URL nor a
+    // header-signed request, as no client signs it.
+    #[test]
+    fn a_presigned_signature_only_validates_in_the_query() {
+        let uri = "/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl";
+
+        let request = TestRequest::put()
+            .uri(uri)
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .insert_header(("authorization", "AWS4-HMAC-SHA256 Credential=an_access_key/20251113/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-acl, Signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251113T155445Z");
+
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
+    }
+
+    // presigned_put and authorization_header: only a presigned URL has an
+    // expiry, a header-signed request holds for the grace around its date.
+    #[test]
+    fn a_valid_signature_says_what_it_was() {
+        let presigned = TestRequest::put()
+            .uri("/upstream/drive-media-storage/item/2b5a76ad-4bfb-4f32-9b6d-ebdd999d3711/test.txt?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-signature=1695606b1548dc5e8819c3a0276951ac12fb3ef58861d3f31d05c8359a06b1ef&x-amz-credential=an_access_key%2F20251113%2Feu-west-1%2Fs3%2Faws4_request&x-amz-date=20251113T155445Z&x-amz-expires=60&x-amz-signedheaders=host%3Bx-amz-acl")
+            .insert_header(("host", "localhost:4444"))
+            .insert_header(("x-amz-acl", "private"))
+            .to_http_request();
+        assert_eq!(
+            verified(&presigned, "20251113T155445Z"),
+            Some(Verified::Presigned {
+                until: to_utc_datetime("20251113T155545Z")
+            })
+        );
+
+        let header_signed = TestRequest::get()
+            .uri("/upstream/drive-media-storage/item/29f00a79-b2ff-49a4-b0d5-814863d21ea8/18-11-2025-a-18h35.ics")
+            .insert_header(("host", "937d7186e461.ngrok-free.app"))
+            .insert_header(("authorization", "AWS4-HMAC-SHA256 Credential=an_access_key/20251117/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=e09656ef6781f03e8eacd0c5a98c18c4a884254982b8a0043201aa6838e8792c"))
+            .insert_header(("x-amz-content-sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+            .insert_header(("x-amz-date", "20251117T151958Z"))
+            .to_http_request();
+        assert_eq!(
+            verified(&header_signed, "20251117T151958Z"),
+            Some(Verified::Header)
+        );
+    }
+
+    // put_image_and_authorization_header with a signed header left out and
+    // its value sent in the query: a signed header is only read from the
+    // headers.
+    #[test]
+    fn a_signed_header_is_only_read_from_the_headers() {
+        let request = TestRequest::put()
+            .uri("/upstream/coucou/image?x-amz-checksum-crc32=8Lrrxw%3D%3D")
+            .insert_header(("x-amz-content-sha256", "110812f67fa1e1f0117f6f3d70241c1a42a7b07711a93c2477cc516d9042f9db"))
+            .insert_header(("x-amz-date", "20251201T073220Z"))
+            .insert_header(("x-amz-sdk-checksum-algorithm", "CRC32"))
+            .insert_header(("authorization", "AWS4-HMAC-SHA256 Credential=an_access_key/20251201/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date;x-amz-sdk-checksum-algorithm, Signature=3d6ec6fbb42c50e044607308f04b11d8d98fd402c9ccf9f997d172251b819a74"))
+            .insert_header(("host", "localhost:4444"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251201T073220Z");
+
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
+    }
+
+    // authorization_header with its signature sent in the query: a presigned
+    // URL always carries an expiry, so this is not one.
+    #[test]
+    fn a_presigned_url_without_an_expiry_does_not_validate() {
+        let uri = "/upstream/drive-media-storage/item/29f00a79-b2ff-49a4-b0d5-814863d21ea8/18-11-2025-a-18h35.ics?x-amz-signature=e09656ef6781f03e8eacd0c5a98c18c4a884254982b8a0043201aa6838e8792c&x-amz-signedheaders=host%3Bx-amz-content-sha256%3Bx-amz-date&x-amz-date=20251117T151958Z";
+
+        let request = TestRequest::get()
+            .uri(uri)
+            .insert_header(("host", "937d7186e461.ngrok-free.app"))
+            .insert_header((
+                "x-amz-content-sha256",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ))
+            .insert_header(("x-amz-date", "20251117T151958Z"))
+            .to_http_request();
+
+        let now = to_utc_datetime("20251117T151958Z");
+
+        assert!(!is_signature_valid_with_date(&request, &config(), now));
     }
 
     #[test]
@@ -467,12 +685,16 @@ mod tests {
             .insert_header(("content-type", "text/plain"))
             .to_http_request();
 
-        let now = to_utc_datetime("20251118T135750Z");
-        assert!(is_signature_valid_with_date(&request, &config(), now));
-
         assert_eq!(
-            unsigned_amz_headers(&request),
-            vec!["x-amz-copy-source".to_string()]
+            verify(
+                &request,
+                &Query::read(None).unwrap(),
+                &config(),
+                to_utc_datetime("20251118T135750Z")
+            ),
+            Err(Rejection::UnsignedHeaders(vec![
+                "x-amz-copy-source".to_string()
+            ]))
         );
     }
 
@@ -488,7 +710,7 @@ mod tests {
             .insert_header(("host", "c0f16bdf2fc8.ngrok-free.app"))
             .to_http_request();
 
-        assert!(unsigned_amz_headers(&request).is_empty());
+        assert!(unsigned(&request).is_empty());
     }
 
     // Presigned URL signed over host;x-amz-acl (same as presigned_put).
@@ -504,7 +726,7 @@ mod tests {
             .insert_header(("x-amz-content-sha256", "UNSIGNED-PAYLOAD"))
             .to_http_request();
 
-        assert!(unsigned_amz_headers(&request).is_empty());
+        assert!(unsigned(&request).is_empty());
 
         let request = TestRequest::put()
             .uri(uri)
@@ -513,10 +735,7 @@ mod tests {
             .insert_header(("x-amz-tagging", "owner=attacker"))
             .to_http_request();
 
-        assert_eq!(
-            unsigned_amz_headers(&request),
-            vec!["x-amz-tagging".to_string()]
-        );
+        assert_eq!(unsigned(&request), vec!["x-amz-tagging".to_string()]);
     }
 
     // Same request as multiple_signed_headers, with the signed

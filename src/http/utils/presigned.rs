@@ -1,109 +1,88 @@
-//! Presigned S3 URLs and Swift TempURLs carry their credential in the query
-//! string. That is what makes a request user-facing, and what the write-once
-//! guard keys on.
+//! A temporary URL carries its credential in the query string: an S3
+//! presigned URL or a Swift TempURL. That is what makes a request
+//! user-facing, and what the write-once guard locks on.
 //!
-//! Keys are read percent-decoded and lowercased, the same way the signature
-//! check and the upstream read them: a spelling that they accept must be
-//! seen here too.
+//! Both are handed over by `Admitted`, and only for the storage the request
+//! is relayed to: an S3 presigned URL whose signature validated, with its
+//! expiry, or a TempURL, its keys percent-decoded and lowercased as Swift
+//! reads them: a spelling that Swift accepts must be seen here too.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use std::collections::HashMap;
 use std::time::Duration;
-use url::form_urlencoded;
 
-use crate::http::utils::verify_signature::SIGNATURE_GRACE;
+use crate::http::utils::admission::{Admitted, S3Signature, Storage};
+use crate::http::utils::query::Query;
+use crate::http::utils::verify_signature::{SIGNATURE_GRACE, Verified};
 use crate::write_once_service::DEFAULT_LOCK_DURATION;
 
-const PRESIGNED_KEYS: [&str; 4] = [
-    "x-amz-signature",
-    "x-amz-expires",
-    "temp_url_sig",
-    "temp_url_expires",
-];
+const TEMP_URL_KEYS: [&str; 2] = ["temp_url_sig", "temp_url_expires"];
 
 /// Longest lock ever taken, so that a credential with an absurd expiry
 /// cannot make Redis refuse the SET. A year is far beyond the seven days
 /// AWS allows a presigned URL to live.
 const MAX_LOCK_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
-pub struct PresignedQuery {
-    presigned: bool,
-    // the last value of each key, as the signature check reads them
-    s3_params: HashMap<String, String>,
+/// How long the write-once lock of a request must hold: until its temporary
+/// URL can no longer be replayed, and never less than the default. None for
+/// a request that carries no temporary URL of the storage it is routed to:
+/// it is not locked.
+///
+/// A query may read as both an S3 presigned URL and a TempURL. Only the
+/// storage the request is routed to sees it: its reading times the lock.
+pub fn lock_duration(admitted: &Admitted, now: DateTime<Utc>) -> Option<Duration> {
+    let left = match admitted.storage() {
+        Storage::S3 {
+            signature: S3Signature::Checked(Verified::Presigned { until }),
+            ..
+        } => remaining(*until, now),
+        Storage::S3 { .. } => return None,
+        Storage::Swift { temp_url } => temp_url.as_ref()?.left(now),
+    };
+
+    Some(left.max(DEFAULT_LOCK_DURATION).min(MAX_LOCK_DURATION))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TempUrl {
     // every value: Swift reads the first one
-    swift_expiries: Vec<String>,
+    expiries: Vec<String>,
 }
 
-fn pairs(query: &str) -> impl Iterator<Item = (String, String)> {
-    form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.to_lowercase(), v.into_owned()))
-}
+impl TempUrl {
+    /// None when the query holds neither a TempURL signature nor an expiry.
+    pub(crate) fn read(query: &Query) -> Option<Self> {
+        let pairs: Vec<(String, String)> = query
+            .swift_params()
+            .into_iter()
+            .filter(|(key, _)| TEMP_URL_KEYS.contains(&key.as_str()))
+            .collect();
 
-impl PresignedQuery {
-    pub fn parse(query: Option<&str>) -> Self {
-        let query = query.unwrap_or_default();
-        // A semicolon separates pairs too for Swift: Python's parse_qs,
-        // which it reads a TempURL with, split on it before 3.9.2. The
-        // signature check does not split on it.
-        let swift_pairs: Vec<(String, String)> = pairs(&query.replace(';', "&")).collect();
+        if pairs.is_empty() {
+            return None;
+        }
 
-        PresignedQuery {
-            presigned: swift_pairs
-                .iter()
-                .any(|(key, _)| PRESIGNED_KEYS.contains(&key.as_str())),
-            s3_params: pairs(query).collect(),
-            swift_expiries: swift_pairs
+        Some(TempUrl {
+            expiries: pairs
                 .into_iter()
                 .filter(|(key, _)| key == "temp_url_expires")
                 .map(|(_, value)| value)
                 .collect(),
-        }
+        })
     }
 
-    /// True when the query carries an S3 presigned signature/expiry or a
-    /// Swift TempURL signature/expiry.
-    pub fn is_presigned(&self) -> bool {
-        self.presigned
-    }
-
-    /// How long a write-once lock must hold for this credential: until it
-    /// can no longer be replayed, and never less than the default.
-    ///
     /// Swift reads `temp_url_expires` with Python's `int()`, which takes
     /// spellings this parser does not: an expiry that cannot be read here
     /// may still be one Swift accepts, so it gets the longest lock. The
     /// lock is only kept if the upstream then accepts the write.
-    pub fn lock_duration(&self, now: DateTime<Utc>) -> Duration {
-        let swift = self
-            .swift_expiries
+    fn left(&self, now: DateTime<Utc>) -> Duration {
+        self.expiries
             .iter()
             .map(|value| match parse_swift_expiry(value) {
                 Some(end) => remaining(end, now),
                 None => MAX_LOCK_DURATION,
             })
-            .max();
-
-        let s3 = self.s3_expires_at().map(|end| remaining(end, now));
-
-        // A query may read as both: the lock outlives whichever lasts longer.
-        swift
-            .max(s3)
+            .max()
             .unwrap_or_default()
-            .max(DEFAULT_LOCK_DURATION)
-            .min(MAX_LOCK_DURATION)
-    }
-
-    /// S3 `x-amz-date + x-amz-expires`, if they can be read.
-    fn s3_expires_at(&self) -> Option<DateTime<Utc>> {
-        let date = self.s3_params.get("x-amz-date")?;
-        let expires_in: u64 = self.s3_params.get("x-amz-expires")?.parse().ok()?;
-        let naive = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").ok()?;
-        let date = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-
-        let end = i64::try_from(expires_in)
-            .ok()
-            .and_then(chrono::TimeDelta::try_seconds)
-            .and_then(|delta| date.checked_add_signed(delta));
-        Some(end.unwrap_or(DateTime::<Utc>::MAX_UTC))
     }
 }
 
@@ -128,50 +107,67 @@ fn parse_swift_expiry(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::default_config;
+    use crate::http::utils::admission::admit;
+    use actix_web::test::TestRequest;
 
-    fn presigned(query: &str) -> bool {
-        PresignedQuery::parse(Some(query)).is_presigned()
+    fn at(s: &str) -> DateTime<Utc> {
+        let naive = NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ").unwrap();
+        DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+    }
+
+    // The lock of a request routed to Swift: without S3 credentials, every
+    // request is.
+    fn swift_lock(query: &str, now: &str) -> Option<Duration> {
+        let request = TestRequest::put()
+            .uri(&format!("/upstream/bucket/key?{}", query))
+            .to_http_request();
+        let admitted = admit(&request, &default_config("https://upstream.com/"), at(now)).unwrap();
+
+        lock_duration(&admitted, at(now))
+    }
+
+    fn is_locked(query: &str) -> bool {
+        swift_lock(query, "20260911T074640Z").is_some()
+    }
+
+    // The lock of a request routed to S3 whose presigned URL validated.
+    fn s3_lock(until: &str, now: &str) -> Duration {
+        lock_duration(&Admitted::s3_presigned(at(until)), at(now)).unwrap()
     }
 
     #[test]
-    fn s3_presigned_urls_are_detected() {
-        assert!(presigned(
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=abc"
-        ));
-        assert!(presigned("x-amz-expires=60&x-amz-signature=abc"));
-        assert!(presigned("X-Amz-Signature=abc"));
+    fn swift_tempurls_are_locked() {
+        assert!(is_locked("temp_url_sig=abc&temp_url_expires=1700000000"));
+        assert!(is_locked("temp_url_sig=abc"));
+        assert!(is_locked("temp_url_expires=1700000000"));
     }
 
     #[test]
-    fn swift_tempurls_are_detected() {
-        assert!(presigned("temp_url_sig=abc&temp_url_expires=1700000000"));
-        assert!(presigned("temp_url_sig=abc"));
-    }
-
-    #[test]
-    fn percent_encoded_key_spellings_are_detected() {
-        assert!(presigned("X-Amz%2DExpires=60&X-Amz-Signature=abc"));
-        assert!(presigned("X-Amz%2DSignature=abc&X-Amz%2DExpires=60"));
-        assert!(presigned("x%2Damz%2Dexpires=60"));
-        assert!(presigned(
+    fn percent_encoded_key_spellings_are_locked() {
+        assert!(is_locked(
             "temp_url%5Fexpires=1700000000&temp_url%5Fsig=abc"
         ));
-        assert!(presigned("%74emp_url_sig=abc"));
+        assert!(is_locked("%74emp_url_sig=abc"));
+    }
+
+    // A storage only honours its own credential: an S3 presigned URL does
+    // not lock a request routed to Swift.
+    #[test]
+    fn a_credential_counts_for_the_storage_the_request_is_routed_to() {
+        assert!(!is_locked("X-Amz-Expires=60&X-Amz-Signature=abc"));
     }
 
     // Python's parse_qs, which Swift reads a TempURL with, also split a
     // query on semicolons before 3.9.2.
     #[test]
-    fn keys_separated_by_semicolons_are_detected() {
-        assert!(presigned(
-            "filename=a;temp_url_sig=abc;temp_url_expires=1700000000"
-        ));
+    fn keys_separated_by_semicolons_are_locked() {
         assert_eq!(
-            lock_duration(
+            swift_lock(
                 "filename=a;temp_url_sig=abc;temp_url_expires=1789120000",
                 "20260911T074640Z"
             ),
-            Duration::from_secs(2 * 3600 + 900)
+            Some(Duration::from_secs(2 * 3600 + 900))
         );
     }
 
@@ -184,74 +180,28 @@ mod tests {
         let now = "20260911T074640Z";
 
         assert_eq!(
-            lock_duration(
+            swift_lock(
                 "temp_url_sig=abc&temp_url_expires=1789120000&temp_url_expires=1",
                 now
             ),
-            Duration::from_secs(2 * 3600 + 900)
+            Some(Duration::from_secs(2 * 3600 + 900))
         );
         assert_eq!(
-            lock_duration(
+            swift_lock(
                 "temp_url_sig=abc&temp_url_expires=1&temp_url_expires=1789120000",
                 now
             ),
-            Duration::from_secs(2 * 3600 + 900)
+            Some(Duration::from_secs(2 * 3600 + 900))
         );
         for unreadable in ["%201789120000", "1_789_120_000", "never"] {
             assert_eq!(
-                lock_duration(
+                swift_lock(
                     &format!("temp_url_sig=abc&temp_url_expires={}", unreadable),
                     now
                 ),
-                MAX_LOCK_DURATION,
+                Some(MAX_LOCK_DURATION),
                 "{}",
                 unreadable
-            );
-        }
-    }
-
-    fn at(s: &str) -> DateTime<Utc> {
-        let naive = NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ").unwrap();
-        DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
-    }
-
-    fn lock_duration(query: &str, now: &str) -> Duration {
-        PresignedQuery::parse(Some(query)).lock_duration(at(now))
-    }
-
-    #[test]
-    fn s3_lock_holds_until_expiry_plus_grace() {
-        // valid for 7 days from 12:00, asked at 12:00 → 7 days + 15 min
-        let query = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=604800&X-Amz-Signature=abc";
-        assert_eq!(
-            lock_duration(query, "20260918T120000Z"),
-            Duration::from_secs(604800 + 900)
-        );
-        // asked one day in: six days + 15 min left
-        assert_eq!(
-            lock_duration(query, "20260919T120000Z"),
-            Duration::from_secs(518400 + 900)
-        );
-    }
-
-    // The signature check does not split on semicolons: what follows one
-    // is part of a value to it, and must not shorten the lock.
-    #[test]
-    fn s3_lock_holds_as_long_as_the_signature_check_accepts() {
-        let now = "20260918T120000Z";
-        let issued = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=604800&X-Amz-Signature=abc";
-
-        for added in [
-            "&x-amz-checksum-mode=a;temp_url_expires=1",
-            "&x-amz-checksum-mode=a;x-amz-expires=1",
-            "&x-amz-checksum-mode=a;x-amz-date=20200101T000000Z",
-            "&temp_url_expires=1",
-        ] {
-            assert_eq!(
-                lock_duration(&format!("{issued}{added}"), now),
-                Duration::from_secs(604800 + 900),
-                "{}",
-                added
             );
         }
     }
@@ -261,66 +211,74 @@ mod tests {
         // 1789120000 is 2026-09-11T09:46:40Z; asked two hours earlier
         let query = "temp_url_sig=abc&temp_url_expires=1789120000";
         assert_eq!(
-            lock_duration(query, "20260911T074640Z"),
-            Duration::from_secs(2 * 3600 + 900)
+            swift_lock(query, "20260911T074640Z"),
+            Some(Duration::from_secs(2 * 3600 + 900))
         );
 
         let query = "temp_url_sig=abc&temp_url_expires=2026-09-11T09:46:40Z";
         assert_eq!(
-            lock_duration(query, "20260911T074640Z"),
-            Duration::from_secs(2 * 3600 + 900)
+            swift_lock(query, "20260911T074640Z"),
+            Some(Duration::from_secs(2 * 3600 + 900))
         );
     }
 
     #[test]
-    fn short_or_unreadable_expiry_falls_back_to_the_default() {
+    fn s3_lock_holds_until_expiry_plus_grace() {
+        // valid for 7 days from 12:00, asked at 12:00 → 7 days + 15 min
+        assert_eq!(
+            s3_lock("20260925T120000Z", "20260918T120000Z"),
+            Duration::from_secs(604800 + 900)
+        );
+        // asked one day in: six days + 15 min left
+        assert_eq!(
+            s3_lock("20260925T120000Z", "20260919T120000Z"),
+            Duration::from_secs(518400 + 900)
+        );
+    }
+
+    #[test]
+    fn a_short_or_passed_expiry_falls_back_to_the_default() {
         // 60 seconds left: the default hour is longer
-        let query = "X-Amz-Date=20260918T120000Z&X-Amz-Expires=60&X-Amz-Signature=abc";
         assert_eq!(
-            lock_duration(query, "20260918T120000Z"),
+            s3_lock("20260918T120100Z", "20260918T120000Z"),
             DEFAULT_LOCK_DURATION
         );
-        // already expired
+        // already expired, still within the grace
         assert_eq!(
-            lock_duration(query, "20260918T130000Z"),
+            s3_lock("20260918T120100Z", "20260918T121000Z"),
             DEFAULT_LOCK_DURATION
         );
-        // no expiry at all, or garbage
+        // a TempURL signature without an expiry
         assert_eq!(
-            lock_duration("X-Amz-Signature=abc", "20260918T120000Z"),
-            DEFAULT_LOCK_DURATION
-        );
-        assert_eq!(
-            lock_duration(
-                "X-Amz-Date=yesterday&X-Amz-Expires=soon&X-Amz-Signature=abc",
-                "20260918T120000Z"
-            ),
-            DEFAULT_LOCK_DURATION
+            swift_lock("temp_url_sig=abc", "20260918T120000Z"),
+            Some(DEFAULT_LOCK_DURATION)
         );
     }
 
     #[test]
     fn absurd_expiry_is_capped() {
         let query = "temp_url_sig=abc&temp_url_expires=9999999999";
-        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
+        assert_eq!(
+            swift_lock(query, "20260918T120000Z"),
+            Some(MAX_LOCK_DURATION)
+        );
         let query = "temp_url_sig=abc&temp_url_expires=99999999999999999999";
-        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
+        assert_eq!(
+            swift_lock(query, "20260918T120000Z"),
+            Some(MAX_LOCK_DURATION)
+        );
+        assert_eq!(
+            s3_lock("20360918T120000Z", "20260918T120000Z"),
+            MAX_LOCK_DURATION
+        );
     }
 
     #[test]
-    fn absurd_s3_expiry_is_capped() {
-        let query =
-            "X-Amz-Date=20260918T120000Z&X-Amz-Expires=9000000000000000000&X-Amz-Signature=abc";
-        assert_eq!(lock_duration(query, "20260918T120000Z"), MAX_LOCK_DURATION);
-    }
-
-    #[test]
-    fn application_requests_are_not_presigned() {
-        assert!(!presigned(""));
-        assert!(!PresignedQuery::parse(None).is_presigned());
-        assert!(!presigned("list-type=2&encoding-type=url"));
-        assert!(!presigned("partNumber=1&uploadId=abc"));
+    fn application_requests_are_not_locked() {
+        assert!(!is_locked(""));
+        assert!(!is_locked("list-type=2&encoding-type=url"));
+        assert!(!is_locked("partNumber=1&uploadId=abc"));
         // a value is not a key
-        assert!(!presigned("q=x-amz-signature"));
+        assert!(!is_locked("q=temp_url_sig"));
     }
 }

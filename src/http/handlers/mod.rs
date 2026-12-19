@@ -15,7 +15,7 @@ pub use simple_proxy::simple_proxy;
 // shared import between handlers
 use super::super::config::HttpConfig;
 use super::super::crypto::*;
-use super::utils::flavor::Flavor;
+use super::utils::admission::{Admitted, S3Signature, Storage};
 use super::utils::s3_helper::sign_request;
 use super::utils::*;
 use actix_web::http::{StatusCode, header};
@@ -44,10 +44,30 @@ pub static FETCH_REQUEST_HEADERS_TO_REMOVE: [header::HeaderName; 2] = [
 
 // An S3 request goes out signed with the proxy's credentials, towards the
 // connect target if one is configured. A Swift request goes out as is.
-pub fn sign_for_upstream(config: &HttpConfig, flavor: Flavor, req: ClientRequest) -> ClientRequest {
-    match (flavor, &config.s3_config) {
-        (Flavor::S3, Some(s3_config)) => config.apply_s3_connect_url(sign_request(req, s3_config)),
-        _ => req,
+//
+// A CORS preflight carries no credential by design, and the upstream
+// evaluates it against the bucket's CORS policy without one. It goes out
+// unsigned: signing it would lend the proxy's credentials to a request
+// nobody authenticated. It still needs the upstream's Host, which
+// sign_request would otherwise have set.
+pub fn sign_for_upstream(admitted: &Admitted, req: ClientRequest) -> Result<ClientRequest, Error> {
+    let Storage::S3 { config, signature } = admitted.storage() else {
+        return Ok(req);
+    };
+
+    let upstream = admitted.upstream();
+    let dialed = match &config.connect_base_url {
+        Some(connect) => upstream.dialed_at(connect),
+        None => upstream.clone(),
+    };
+
+    match signature {
+        S3Signature::Preflight => Ok(req
+            .insert_header(("host", upstream.host()))
+            .uri(dialed.as_received())),
+        S3Signature::Unchecked | S3Signature::Checked(_) => sign_request(req, upstream, config)
+            .map(|signed| signed.uri(dialed.without_s3_signature()))
+            .ok_or_else(|| actix_web::error::ErrorBadGateway("upstream URL too long")),
     }
 }
 

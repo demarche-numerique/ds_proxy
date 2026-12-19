@@ -43,3 +43,9 @@ serial_test = "*"
 serde_json = "*"
 uuid = { version = "*", features = ["v4"] }
 tempfile = "*"
+
+# The lists are in clippy.toml. url::Url reads the operator's configuration
+# and nothing else: src/http, where the request arrives, denies it.
+[lints.clippy]
+disallowed_types = "allow"
+disallowed_methods = "deny"

@@ -1,14 +1,13 @@
 use super::super::config::HttpConfig;
-use super::utils::flavor::{Flavor, detect_flavor};
-use super::utils::presigned::PresignedQuery;
-use super::utils::verify_signature::{is_signature_valid, unsigned_amz_headers};
+use super::utils::admission::{Admitted, Refusal, admit};
+use super::utils::presigned::lock_duration;
 use crate::write_once_service::WriteOnceService;
-use actix_web::http::{Method, Uri};
+use actix_web::http::Uri;
 use actix_web::{
     Error, HttpMessage,
     body::MessageBody,
     dev::{Payload, ServiceRequest, ServiceResponse},
-    error::{ErrorForbidden, ErrorUnauthorized},
+    error::{ErrorBadRequest, ErrorForbidden, ErrorInternalServerError, ErrorUnauthorized},
     middleware::Next,
     web,
 };
@@ -23,26 +22,28 @@ pub async fn ensure_write_once(
     mut req: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
-    let uri = req.uri();
+    // Nothing is locked for a request the signature check did not see.
+    let Some(admitted) = req.extensions().get::<Admitted>().cloned() else {
+        log::error!(
+            "write-once guard reached before the signature check for {} {}",
+            req.method(),
+            req.path()
+        );
+        return Err(ErrorInternalServerError("request not admitted"));
+    };
 
-    // Only guard presigned/user-facing writes: Swift TempURLs and S3
-    // presigned URLs, recognised on decoded query keys. Both flavors are
-    // covered so write-once holds in dual mode too.
-    let presigned = PresignedQuery::parse(uri.query());
-    if !presigned.is_presigned() {
+    // Only a temporary URL is guarded. Its lock must outlive it, or the URL
+    // becomes replayable again once the lock expires.
+    let Some(lock_duration) = lock_duration(&admitted, Utc::now()) else {
         return next.call(req).await;
-    }
-
-    // The lock must outlive the credential, or the URL becomes replayable
-    // again once the lock expires.
-    let lock_duration = presigned.lock_duration(Utc::now());
+    };
 
     let write_once_service = req
         .app_data::<web::Data<WriteOnceService>>()
         .unwrap()
         .clone();
 
-    let path = normalized_path(uri);
+    let path = normalized_path(req.uri());
 
     // key was set before, early return and deny access because we only write once
     let lock = match write_once_service.lock(&path, lock_duration).await {
@@ -174,48 +175,43 @@ pub async fn verify_s3_signature(
     service_request: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
-    if service_request.method() == Method::OPTIONS {
-        return next.call(service_request).await;
-    }
-
     let config = service_request.app_data::<web::Data<HttpConfig>>().unwrap();
 
-    // In dual mode only S3-flavored requests are signature-checked; Swift
-    // requests delegate auth to the upstream. In single mode every request is
-    // treated as S3 when credentials are configured (unchanged behavior).
-    let is_s3_request = !config.dual || detect_flavor(service_request.request()) == Flavor::S3;
-
-    if let Some(s3_config) = &config.s3_config
-        && is_s3_request
-        && !s3_config.bypass_signature_check
-    {
-        if !is_signature_valid(service_request.request(), s3_config) {
+    match admit(service_request.request(), config, Utc::now()) {
+        Ok(admitted) => {
+            service_request.extensions_mut().insert(admitted);
+            next.call(service_request).await
+        }
+        Err(Refusal::DisguisedSignatureName) => {
+            log::warn!(
+                "Percent-encoded signature parameter name for {} {}",
+                service_request.method(),
+                service_request.path()
+            );
+            Err(ErrorBadRequest(
+                "The name of a signature parameter must not be percent-encoded",
+            ))
+        }
+        Err(Refusal::InvalidSignature) => {
             log::warn!(
                 "Invalid S3 signature for {} {}",
                 service_request.method(),
                 service_request.path()
             );
-            return Err(ErrorUnauthorized("Invalid S3 signature"));
+            Err(ErrorUnauthorized("Invalid S3 signature"))
         }
-
-        // The signature only vouches for the headers the client signed.
-        // Every other x-amz- header would be re-signed by the proxy with
-        // its own credentials, so refuse them like S3 does.
-        let unsigned = unsigned_amz_headers(service_request.request());
-        if !unsigned.is_empty() {
+        Err(Refusal::UnsignedHeaders(unsigned)) => {
             log::warn!(
                 "Unsigned x-amz- headers {:?} for {} {}",
                 unsigned,
                 service_request.method(),
                 service_request.path()
             );
-            return Err(ErrorForbidden(
+            Err(ErrorForbidden(
                 "There were headers present in the request which were not signed",
-            ));
+            ))
         }
     }
-
-    next.call(service_request).await
 }
 
 #[cfg(test)]

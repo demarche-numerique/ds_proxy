@@ -2,8 +2,6 @@ use super::s3_config::S3Config;
 use super::{args, keyring::Keyring, keyring_utils::load_keyring};
 use crate::redis_config::RedisConfig;
 use actix_web::HttpRequest;
-use actix_web::http::Uri;
-use awc::ClientRequest;
 use aws_credential_types::Credentials;
 use std::any::type_name;
 use std::env;
@@ -43,24 +41,56 @@ pub struct EncryptConfig {
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
-    // Resolved upstream per flavor. In single mode exactly one is Some and every
-    // request uses it; in dual mode both are Some and requests are routed by
-    // their detected flavor.
-    pub s3_upstream_base_url: Option<Url>,
-    pub swift_upstream_base_url: Option<Url>,
-    // True only when both an S3 upstream and an explicit Swift upstream are
-    // configured together with S3 credentials: requests are then dispatched per
-    // their detected flavor. Otherwise the proxy serves a single backend.
-    pub dual: bool,
+    pub storages: Storages,
     pub keyring: Keyring,
     pub address: Option<SocketAddr>,
     pub socket_path: Option<PathBuf>,
     pub local_encryption_directory: PathBuf,
-    pub s3_config: Option<S3Config>,
     pub backend_connection_timeout: Duration,
-    pub write_once: bool,
-    pub redis_config: RedisConfig,
+    pub write_once: WriteOnce,
     pub bypass_ssl_certificate_check: bool,
+}
+
+/// The storages the proxy relays to: one, or both. With both, a request
+/// goes to S3 when it carries an S3 signature, to Swift otherwise. An S3
+/// storage always comes with the credentials to sign for it.
+#[derive(Debug, Clone)]
+pub enum Storages {
+    S3(S3Storage),
+    Swift(SwiftStorage),
+    Dual { s3: S3Storage, swift: SwiftStorage },
+}
+
+#[derive(Debug, Clone)]
+pub struct S3Storage {
+    pub base_url: Url,
+    pub config: S3Config,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwiftStorage {
+    pub base_url: Url,
+}
+
+/// Whether a temporary URL allows one successful PUT only. That takes
+/// Redis, where the locks are kept, and the S3 signature check, which
+/// enforces the expiry of a presigned URL: the check can only be bypassed
+/// with write-once off.
+#[derive(Debug, Clone)]
+pub enum WriteOnce {
+    On(RedisConfig),
+    Off { bypass_s3_signature_check: bool },
+}
+
+impl WriteOnce {
+    pub fn checks_s3_signature(&self) -> bool {
+        !matches!(
+            self,
+            WriteOnce::Off {
+                bypass_s3_signature_check: true
+            }
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,8 +222,6 @@ impl Config {
                 backend_connection_timeout
             );
 
-            let write_once = bool_from(args.flag_write_once, "WRITE_ONCE");
-
             let bypass_ssl_certificate_check = bool_from(
                 args.flag_bypass_ssl_certificate_check,
                 "BYPASS_SSL_CERTIFICATE_CHECK",
@@ -208,25 +236,11 @@ impl Config {
                 &args.flag_s3_secret_key,
                 &args.flag_s3_region,
             ) {
-                (Some(s3_access_key), Some(s3_secret_key), Some(region)) => {
-                    let bypass_signature_check = bool_from(
-                        args.flag_bypass_s3_signature_check,
-                        "BYPASS_S3_SIGNATURE_CHECK",
-                    );
-
-                    Some(S3Config::new(
-                        Credentials::new(
-                            s3_access_key,
-                            s3_secret_key,
-                            None,
-                            None,
-                            "cli-credentials",
-                        ),
-                        region.to_string(),
-                        bypass_signature_check,
-                        s3_connect_base_url,
-                    ))
-                }
+                (Some(s3_access_key), Some(s3_secret_key), Some(region)) => Some(S3Config::new(
+                    Credentials::new(s3_access_key, s3_secret_key, None, None, "cli-credentials"),
+                    region.to_string(),
+                    s3_connect_base_url,
+                )),
                 (None, None, None) => {
                     if s3_connect_base_url.is_some() {
                         log::warn!("s3_connect_url is set but no S3 credentials: ignoring it");
@@ -239,53 +253,78 @@ impl Config {
                 ),
             };
 
+            // The bypass only means something with S3 credentials.
+            let bypass_s3_signature_check = s3_config.is_some()
+                && bool_from(
+                    args.flag_bypass_s3_signature_check,
+                    "BYPASS_S3_SIGNATURE_CHECK",
+                );
+            let write_once = match (
+                bool_from(args.flag_write_once, "WRITE_ONCE"),
+                bypass_s3_signature_check,
+            ) {
+                (true, true) => panic!(
+                    "--write-once cannot be combined with --bypass-s3-signature-check: \
+                     without the check, the proxy does not enforce the expiry of an S3 \
+                     presigned URL, so no lock can outlast it"
+                ),
+                (true, false) => WriteOnce::On(RedisConfig::create_redis_config(args)),
+                (false, bypass_s3_signature_check) => WriteOnce::Off {
+                    bypass_s3_signature_check,
+                },
+            };
+
             // Dual mode requires an explicit Swift upstream *and* the ability to
             // sign S3 traffic. An explicit Swift upstream without credentials
             // degrades to Swift-only.
-            let dual = raw_swift_upstream.is_some() && s3_config.is_some();
-            if raw_swift_upstream.is_some() && s3_config.is_none() {
-                log::warn!(
-                    "--swift-upstream-url set without S3 credentials: running in Swift-only \
-                     mode (no S3 traffic)"
-                );
-            }
-
-            if s3_config.is_some() && s3_upstream_base_url.is_none() {
-                panic!(
+            let storages = match (s3_config, s3_upstream_base_url, swift_upstream_base_url) {
+                (Some(_), None, _) => panic!(
                     "S3 credentials provided but no S3 upstream: set --upstream-url \
                      or --s3-upstream-url"
-                );
-            }
-            if s3_config.is_none() && swift_upstream_base_url.is_none() {
-                panic!(
+                ),
+                (None, _, None) => panic!(
                     "No upstream configured: set --upstream-url, --s3-upstream-url \
                      or --swift-upstream-url"
-                );
-            }
+                ),
+                (Some(config), Some(base_url), Some(swift_base_url))
+                    if raw_swift_upstream.is_some() =>
+                {
+                    Storages::Dual {
+                        s3: S3Storage { base_url, config },
+                        swift: SwiftStorage {
+                            base_url: swift_base_url,
+                        },
+                    }
+                }
+                (Some(config), Some(base_url), _) => Storages::S3(S3Storage { base_url, config }),
+                (None, _, Some(base_url)) => {
+                    if raw_swift_upstream.is_some() {
+                        log::warn!(
+                            "--swift-upstream-url set without S3 credentials: running in \
+                             Swift-only mode (no S3 traffic)"
+                        );
+                    }
+                    Storages::Swift(SwiftStorage { base_url })
+                }
+            };
 
             log::info!(
                 "mode: {}",
-                if dual {
-                    "dual S3+Swift"
-                } else if s3_config.is_some() {
-                    "S3"
-                } else {
-                    "Swift"
+                match storages {
+                    Storages::Dual { .. } => "dual S3+Swift",
+                    Storages::S3(_) => "S3",
+                    Storages::Swift(_) => "Swift",
                 }
             );
 
             Config::Http(HttpConfig {
                 keyring,
-                s3_upstream_base_url,
-                swift_upstream_base_url,
-                dual,
+                storages,
                 address,
                 socket_path,
                 local_encryption_directory,
-                s3_config,
                 backend_connection_timeout,
                 write_once,
-                redis_config: RedisConfig::create_redis_config(args),
                 bypass_ssl_certificate_check,
             })
         }
@@ -325,63 +364,7 @@ fn normalize_and_parse_upstream_url(mut url: String) -> Url {
     Url::parse(&url).unwrap()
 }
 
-// Build the upstream URL for a request, given the already-resolved upstream
-// base (see http::utils::flavor::route). The base always ends with '/'.
-pub fn create_upstream_url(req: &HttpRequest, base: &Url) -> String {
-    let raw_path = req.uri().path();
-    // Strip the /upstream/ prefix to get the raw tail, preserving original encoding
-    let tail = raw_path
-        .strip_prefix("/upstream/")
-        .or_else(|| raw_path.strip_prefix("/upstream"))
-        .unwrap_or("");
-
-    let base = base.as_str(); // always ends with '/'
-    let url = if req.query_string().is_empty() {
-        format!("{}{}", base, tail)
-    } else {
-        format!("{}{}?{}", base, tail, req.query_string())
-    };
-
-    log::debug!("Created upstream url: {}", url);
-
-    url
-}
-
 impl HttpConfig {
-    // Points an already-signed request at the connect target, if one is
-    // configured. Only the dialed scheme/host/port change; the signature and the
-    // Host header stay on the upstream.
-    pub fn apply_s3_connect_url(&self, req: ClientRequest) -> ClientRequest {
-        let connection_url = self.connection_url(&req.get_uri().to_string());
-        req.uri(connection_url)
-    }
-
-    fn connection_url(&self, upstream_url: &str) -> String {
-        let connect = self
-            .s3_config
-            .as_ref()
-            .and_then(|c| c.connect_base_url.as_ref());
-
-        match connect {
-            None => upstream_url.to_string(),
-            Some(connect) => {
-                // Keep path and query verbatim (not via `url::Url`). `port()`
-                // keeps an explicit port and omits a default one, as the previous
-                // `url::Url` form did.
-                let uri = Uri::from_str(upstream_url).expect("upstream url should be valid");
-                let host = connect.host_str().unwrap_or_default();
-                let authority = match connect.port() {
-                    Some(port) => format!("{host}:{port}"),
-                    None => host.to_string(),
-                };
-                let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-                let url = format!("{}://{}{}", connect.scheme(), authority, path_and_query);
-                log::debug!("Created connection url: {}", url);
-                url
-            }
-        }
-    }
-
     pub fn local_encryption_path_for(&self, req: &HttpRequest) -> Option<PathBuf> {
         let name = req.match_info().get("name").unwrap();
         let safe_name = Path::new(name).file_name()?;
@@ -405,7 +388,7 @@ fn read_file_content(path_string: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
@@ -452,160 +435,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_create_upstream_url() {
-        let config = default_config("https://upstream.com/");
-        let jailed_config = default_config("https://upstream.com/jail/cell/");
-
-        // Simple file
-        let req = TestRequest::default()
-            .uri("/upstream/file")
-            .to_http_request();
-        assert_eq!(upstream_url(&config, &req), "https://upstream.com/file");
-        assert_eq!(
-            upstream_url(&jailed_config, &req),
-            "https://upstream.com/jail/cell/file"
-        );
-
-        // Subdirectory
-        let req = TestRequest::default()
-            .uri("/upstream/sub/dir/file")
-            .to_http_request();
-        assert_eq!(
-            upstream_url(&config, &req),
-            "https://upstream.com/sub/dir/file"
-        );
-        assert_eq!(
-            upstream_url(&jailed_config, &req),
-            "https://upstream.com/jail/cell/sub/dir/file"
-        );
-
-        // Query string preserved
-        let req = TestRequest::default()
-            .uri("/upstream/bucket/file.zip?p1=ok1&p2=ok2")
-            .to_http_request();
-        assert_eq!(
-            upstream_url(&config, &req),
-            "https://upstream.com/bucket/file.zip?p1=ok1&p2=ok2"
-        );
-
-        // No name — returns base URL
-        let req = TestRequest::default().uri("/upstream").to_http_request();
-        assert_eq!(upstream_url(&config, &req), "https://upstream.com/");
-
-        // Encoding preserved transparently (no decode → re-encode cycle)
-        let req = TestRequest::default()
-            .uri("/upstream/plop%20plop%27plop.png")
-            .to_http_request();
-        assert_eq!(
-            upstream_url(&config, &req),
-            "https://upstream.com/plop%20plop%27plop.png"
-        );
-
-        // ".." forwarded as-is (not resolved) — upstream handles it
-        let req = TestRequest::default()
-            .uri("/upstream/../escape")
-            .to_http_request();
-        assert_eq!(
-            upstream_url(&config, &req),
-            "https://upstream.com/../escape"
-        );
-        assert_eq!(
-            upstream_url(&jailed_config, &req),
-            "https://upstream.com/jail/cell/../escape"
-        );
+    pub(crate) fn base_url(url: &str) -> Url {
+        normalize_and_parse_upstream_url(url.to_string())
     }
 
-    // Proof that Url::join is vulnerable to scheme-relative SSRF (RFC 3986 §4.2)
-    #[test]
-    fn test_ssrf_url_join_replaces_host() {
-        let base = Url::parse("https://upstream.com/jail/cell/").unwrap();
-        let ssrf = base.join("//evil.com:8080/secret").unwrap();
-        assert_eq!(ssrf.host_str().unwrap(), "evil.com");
-    }
-
-    // With string concatenation, the host is NEVER replaced
-    #[test]
-    fn test_ssrf_eliminated_by_concatenation() {
-        let config = default_config("https://upstream.com/");
-
-        let req = TestRequest::default()
-            .uri("/upstream///evil.com:8080/secret")
-            .to_http_request();
-
-        let url = upstream_url(&config, &req);
-        assert!(
-            url.starts_with("https://upstream.com/"),
-            "host must always be upstream.com, got: {}",
-            url
-        );
-    }
-
-    #[test]
-    fn test_connection_url() {
-        // Without a connect target, the connection url is the upstream unchanged.
-        let config = default_config("https://s3.sbg.io.cloud.ovh.net/");
-        let upstream = "https://s3.sbg.io.cloud.ovh.net/bucket/file?x=1";
-        assert_eq!(config.connection_url(upstream), upstream);
-
-        // With a connect target, only scheme/host/port are swapped; path and query stay.
-        let mut connected = default_config("https://s3.sbg.io.cloud.ovh.net/");
-        connected.s3_config = Some(s3_config_with_connect("http://192.168.33.70:8006"));
-        assert_eq!(
-            connected.connection_url(upstream),
-            "http://192.168.33.70:8006/bucket/file?x=1"
-        );
-
-        // A dot segment in the key is a distinct object for the storage; the
-        // dialed request is signed on the path as received, so swapping the
-        // connect target must not resolve the path either.
-        let dotted = "https://s3.sbg.io.cloud.ovh.net/bucket/a/../b?x=1";
-        assert_eq!(
-            connected.connection_url(dotted),
-            "http://192.168.33.70:8006/bucket/a/../b?x=1"
-        );
-
-        // A connect target without explicit port falls back to the scheme default.
-        let mut connected_default_port = default_config("https://s3.sbg.io.cloud.ovh.net/");
-        connected_default_port.s3_config = Some(s3_config_with_connect("http://192.168.33.70"));
-        assert_eq!(
-            connected_default_port.connection_url(upstream),
-            "http://192.168.33.70/bucket/file?x=1"
-        );
-    }
-
-    fn s3_config_with_connect(connect: &str) -> S3Config {
-        S3Config::new(
-            Credentials::new("key", "secret", None, None, "test"),
-            "region".to_string(),
-            true,
-            Some(Url::parse(connect).unwrap()),
-        )
-    }
-
-    // Builds the upstream url using the config's S3 upstream as the base, the
-    // way a routed S3 request would.
-    fn upstream_url(config: &HttpConfig, req: &HttpRequest) -> String {
-        create_upstream_url(req, config.s3_upstream_base_url.as_ref().unwrap())
-    }
-
-    fn default_config(upstream_base_url: &str) -> HttpConfig {
+    pub(crate) fn default_config(upstream_base_url: &str) -> HttpConfig {
         let keyring = Keyring::new(HashMap::new());
 
         HttpConfig {
             keyring,
-            s3_upstream_base_url: Some(normalize_and_parse_upstream_url(
-                upstream_base_url.to_string(),
-            )),
-            swift_upstream_base_url: None,
-            dual: false,
+            storages: Storages::Swift(SwiftStorage {
+                base_url: base_url(upstream_base_url),
+            }),
             address: Some("127.0.0.1:1234".to_socket_addrs().unwrap().next().unwrap()),
             socket_path: None,
             local_encryption_directory: PathBuf::from(DEFAULT_LOCAL_ENCRYPTION_DIRECTORY),
-            s3_config: None,
             backend_connection_timeout: Duration::from_secs(1),
-            write_once: false,
-            redis_config: RedisConfig::default(),
+            write_once: WriteOnce::Off {
+                bypass_s3_signature_check: false,
+            },
             bypass_ssl_certificate_check: true,
         }
     }

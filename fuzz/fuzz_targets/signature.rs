@@ -1,6 +1,6 @@
 #![no_main]
 
-use ds_proxy::http::utils::verify_signature::{is_signature_valid_with_date, unsigned_amz_headers};
+use ds_proxy::http::utils::verify_signature::is_signature_valid_with_date;
 use ds_proxy_fuzz::{now, request, s3_config};
 use libfuzzer_sys::fuzz_target;
 
@@ -12,5 +12,4 @@ fuzz_target!(|data: &[u8]| {
     let config = s3_config("a_secret_no_seed_was_signed_with");
 
     assert!(!is_signature_valid_with_date(&request, &config, now()));
-    unsigned_amz_headers(&request);
 });
